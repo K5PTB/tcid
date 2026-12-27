@@ -14,17 +14,27 @@
 
 #include <libwebsockets.h>
 
+#include "audio.h"
 #include "proto.h"
 #include "radio.h"
+#include "sound.h"
 #include "util.h"
 
 #define TICK_MS        30       /* 4.7, note 7 */
 #define FRAME_MAX      4096
 #define IN_MAX         65536
 #define OUT_MAX        (1024 * 1024)
+#define AUDIO_OUT_MAX  (256 * 1024)     /* a second and more of the largest */
 #define IDLE_PING_MS   20000
 #define IDLE_DROP_MS   60000
 #define TX_PING_MS     1000
+
+struct packet
+{
+    struct packet *next;
+    size_t len;
+    unsigned char data[];       /* LWS_PRE bytes, then the frame */
+};
 
 struct session
 {
@@ -36,6 +46,9 @@ struct session
     char *out;
     size_t out_len;
     size_t out_size;
+    struct packet *audio;       /* the oldest first */
+    size_t audio_len;
+    bool audio_dropped;
     int64_t heard_at;
     int64_t pinged_at;
     bool want_ping;
@@ -47,6 +60,8 @@ struct server
     const struct config *cfg;
     struct lws_context *context;
     struct proto proto;
+    struct audio audio;
+    struct sound *sound[MAX_RADIOS];
     struct radio *radio[MAX_RADIOS];
     struct radio_info info[MAX_RADIOS];
     struct session *session[MAX_CLIENTS];
@@ -123,12 +138,109 @@ static void send_text(void *arg, unsigned client, const char *text)
     lws_callback_on_writable(s->wsi);
 }
 
+static void drop_audio(struct session *s)
+{
+    while (s->audio)
+    {
+        struct packet *p = s->audio;
+
+        s->audio = p->next;
+        free(p);
+    }
+
+    s->audio_len = 0;
+}
+
+static void send_audio(void *arg, unsigned client, const unsigned char *frame,
+                       size_t len)
+{
+    struct session *s = by_id(client);
+    struct stream_header h;
+    struct packet **end;
+    struct packet *p;
+
+    (void) arg;
+
+    if (!s || s->closing || !stream_get_header(frame, len, &h))
+    {
+        return;
+    }
+
+    if (h.type == STREAM_TX_CHRONO && h.count == 0)
+    {
+        drop_audio(s);          /* received before: it would only delay this */
+    }
+
+    /* A slow link loses audio rather than its place in time. */
+    if (s->audio_len + len > AUDIO_OUT_MAX)
+    {
+        if (!s->audio_dropped)
+        {
+            log_msg(LOG_INFO, "client %u: too slow for its audio; some is left "
+                    "out", client);
+        }
+
+        s->audio_dropped = true;
+        return;
+    }
+
+    p = malloc(sizeof(*p) + LWS_PRE + len);
+
+    if (!p)
+    {
+        return;
+    }
+
+    p->next = NULL;
+    p->len = len;
+    memcpy(p->data + LWS_PRE, frame, len);
+
+    for (end = &s->audio; *end; end = &(*end)->next)
+    {
+    }
+
+    *end = p;
+    s->audio_len += len;
+    lws_callback_on_writable(s->wsi);
+}
+
+/* Brings the audio in line with who is transmitting. After anything that can
+ * change that, so that an unkey silences the audio at once. */
+static void follow(void)
+{
+    enum tx_source source;
+    unsigned client;
+    int radio;
+    int r;
+
+    if (!srv.proto.audio)
+    {
+        return;
+    }
+
+    for (r = 0; r < srv.proto.n_radios; r++)
+    {
+        bool busy = proto_busy(&srv.proto, r);
+
+        audio_pause(&srv.audio, r, busy);
+
+        if (srv.sound[r])
+        {
+            sound_listen(srv.sound[r], !busy && audio_wanted(&srv.audio, r));
+        }
+    }
+
+    source = proto_tx_source(&srv.proto, &client, &radio);
+    audio_transmit(&srv.audio, source, client, radio);
+}
+
 /* The client is gone, whether or not its socket is. */
 static void leave(struct session *s)
 {
     if (s->id)
     {
         proto_disconnect(&srv.proto, s->id);
+        follow();
     }
 }
 
@@ -150,6 +262,8 @@ static void radio_events(void)
             proto_event(&srv.proto, r, &ev, now);
         }
     }
+
+    follow();
 }
 
 static void check_links(int64_t now)
@@ -193,11 +307,13 @@ static void tick(lws_sorted_usec_list_t *timer)
 
     radio_events();
     proto_tick(&srv.proto, now);
+    follow();
     check_links(now);
     lws_sul_schedule(srv.context, 0, timer, tick, TICK_MS * LWS_US_PER_MS);
 }
 
-static void on_radio(void *arg)
+/* Called on the threads of the radios and the sound devices. */
+static void on_news(void *arg)
 {
     (void) arg;
 
@@ -279,6 +395,7 @@ static void on_close(struct session *s)
 
     free(s->in);
     free(s->out);
+    drop_audio(s);
     s->in = s->out = NULL;
 }
 
@@ -289,8 +406,7 @@ static int on_receive(struct lws *wsi, struct session *s, const char *data,
 
     s->heard_at = now_ms();
 
-    /* Audio has nowhere to go yet. */
-    if (s->closing || lws_frame_is_binary(wsi))
+    if (s->closing)
     {
         return 0;
     }
@@ -315,8 +431,17 @@ static int on_receive(struct lws *wsi, struct session *s, const char *data,
 
     if (lws_is_final_fragment(wsi) && !lws_remaining_packet_payload(wsi))
     {
-        log_msg(LOG_DEBUG, "client %u > %s", s->id, in);
-        proto_text(&srv.proto, s->id, in, now_ms());
+        if (lws_frame_is_binary(wsi))
+        {
+            audio_binary(&srv.audio, s->id, (unsigned char *) in, s->in_len);
+        }
+        else
+        {
+            log_msg(LOG_DEBUG, "client %u > %s", s->id, in);
+            proto_text(&srv.proto, s->id, in, now_ms());
+            follow();
+        }
+
         s->in_len = 0;
     }
 
@@ -367,7 +492,25 @@ static int on_writable(struct lws *wsi, struct session *s)
         memmove(s->out, s->out + len, s->out_len);
     }
 
-    if (s->out_len || s->want_ping)
+    else if (s->audio)
+    {
+        struct packet *p = s->audio;
+        int sent = lws_write(wsi, p->data + LWS_PRE, p->len, LWS_WRITE_BINARY);
+
+        s->audio = p->next;
+        s->audio_len -= p->len;
+        s->audio_dropped = s->audio_dropped && s->audio;
+
+        if (sent < (int) p->len)
+        {
+            free(p);
+            return -1;
+        }
+
+        free(p);
+    }
+
+    if (s->out_len || s->want_ping || s->audio)
     {
         lws_callback_on_writable(wsi);
     }
@@ -404,6 +547,7 @@ static int callback(struct lws *wsi, enum lws_callback_reasons reason,
 
     case LWS_CALLBACK_EVENT_WAIT_CANCELLED:
         radio_events();
+        audio_pump(&srv.audio);
         return 0;
 
     default:
@@ -430,6 +574,46 @@ static bool submit(void *ctx, const struct radio_req *req)
     return radio_submit(ctx, req);
 }
 
+static bool sound_ready(void *sound)
+{
+    return sound_can_send(sound);
+}
+
+static bool open_sound(int i, struct proto_radio *pr)
+{
+    const struct radio_config *cfg = &srv.cfg->radio[i];
+    struct audio_device *d = &srv.audio.device[i];
+
+    if (!cfg->audio_in[0] && !cfg->audio_out[0])
+    {
+        return true;
+    }
+
+    srv.sound[i] = sound_create(cfg->audio_in, cfg->audio_out, on_news, NULL);
+
+    if (!srv.sound[i])
+    {
+        log_msg(LOG_ERROR, "can't start the sound devices");
+        return false;
+    }
+
+    d->ctx = srv.sound[i];
+    d->read = sound_read;
+    d->tx_start = sound_tx_start;
+    d->tx_stop = sound_tx_stop;
+    d->write = sound_write;
+    d->played = sound_played;
+    srv.proto.audio = &srv.audio;
+
+    if (cfg->audio_out[0])
+    {
+        pr->sound_ready = sound_ready;
+        pr->sound = srv.sound[i];
+    }
+
+    return true;
+}
+
 static bool open_radios(void)
 {
     char err[256];
@@ -437,9 +621,9 @@ static bool open_radios(void)
 
     for (i = 0; i < srv.cfg->n_radios; i++)
     {
-        struct proto_radio pr;
+        struct proto_radio pr = { 0 };
 
-        srv.radio[i] = radio_create(&srv.cfg->radio[i], on_radio, NULL, err,
+        srv.radio[i] = radio_create(&srv.cfg->radio[i], on_news, NULL, err,
                                     sizeof(err));
 
         if (!srv.radio[i])
@@ -453,6 +637,12 @@ static bool open_radios(void)
         pr.state = radio_state(srv.radio[i]);
         pr.submit = submit;
         pr.ctx = srv.radio[i];
+
+        if (!open_sound(i, &pr))
+        {
+            return false;
+        }
+
         proto_add_radio(&srv.proto, &pr);
     }
 
@@ -505,6 +695,7 @@ bool server_run(const struct config *cfg)
     srv.cfg = cfg;
     srv.link_timeout_ms = cfg->link_timeout_s * 1000;
     proto_init(&srv.proto, send_text, NULL);
+    audio_init(&srv.audio, send_audio, NULL);
 
     ok = open_radios() && open_network();
 
@@ -524,15 +715,17 @@ bool server_run(const struct config *cfg)
         log_msg(LOG_INFO, "stopping");
     }
 
-    /* The radios first: they unkey. They may still call on_radio(), so the
+    /* The radios first: they unkey. They may still call on_news(), so the
      * network goes after them. */
     for (i = 0; i < MAX_RADIOS; i++)
     {
         radio_destroy(srv.radio[i]);
+        sound_destroy(srv.sound[i]);
     }
 
     /* Clients that leave from here on have no radio to unkey. */
     srv.proto.n_radios = 0;
+    srv.proto.audio = NULL;
     txlock_init(&srv.proto.tx);
     context = srv.context;
 

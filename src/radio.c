@@ -102,6 +102,8 @@ struct radio
     int reqs_since_poll;
     int64_t dial_until;         /* the operator is turning the dial */
     bool dial_turn;             /* the frequency is next */
+    bool power_lent;            /* `own_power` must be put back */
+    float own_power;
     int64_t last_rit;
     int64_t last_xit;
 };
@@ -231,6 +233,8 @@ static void read_info(struct radio *r)
     read_level(r, P_SWR, RIG_LEVEL_SWR);
 
     info->can_cw_text = info->can_tx && caps->send_morse != NULL;
+    info->can_tune_power = info->can_tx && info->can_get[P_DRIVE]
+                           && info->can_set[P_DRIVE];
 
     pthread_mutex_lock(&r->lock);
     r->shared_info = *info;
@@ -406,6 +410,9 @@ static void watch_connection(struct radio *r)
         return;
     }
 
+    /* Hamlib may send a command byte by byte. Don't let the system hold the
+     * later ones back until the first is acknowledged. */
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (const void *) &on, sizeof(on));
     setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on));
 #ifdef __APPLE__
     setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &idle, sizeof(idle));
@@ -660,6 +667,28 @@ static void get_split(struct radio *r)
 }
 
 /* The last over's readings say nothing about the next. */
+/* Puts back the power a tune carrier replaced. False if it is still owed. */
+static bool return_power(struct radio *r)
+{
+    value_t val;
+
+    if (!r->power_lent)
+    {
+        return true;
+    }
+
+    memset(&val, 0, sizeof(val));
+    val.f = r->own_power;
+
+    if (!set_level(r, RIG_LEVEL_RFPOWER, val))
+    {
+        return false;
+    }
+
+    r->power_lent = false;
+    return true;
+}
+
 static void forget_tx_meters(struct radio *r)
 {
     rstate_forget(&r->state, P_TX_POWER);
@@ -777,7 +806,12 @@ static void refresh(struct radio *r, enum param p)
         break;
 
     case P_DRIVE:
-        get_percent(r, p, RIG_LEVEL_RFPOWER);
+        /* The power of a tune carrier isn't this setting. */
+        if (!r->power_lent)
+        {
+            get_percent(r, p, RIG_LEVEL_RFPOWER);
+        }
+
         break;
 
     case P_AF:
@@ -933,6 +967,13 @@ static bool set_param(struct radio *r, enum param p, int64_t a, int64_t b)
         return set_func(r, func_of(p), a != 0);
 
     case P_DRIVE:
+        if (r->power_lent)
+        {
+            r->own_power = (float) a / 100.0f;
+            rstate_set(&r->state, P_DRIVE, a, 0);
+            return true;
+        }
+
         return set_percent(r, RIG_LEVEL_RFPOWER, a);
 
     case P_AF:
@@ -1009,6 +1050,7 @@ static bool try_unkey(struct radio *r)
     r->keyed = false;
     rstate_set(&r->state, P_TRX, 0, 0);
     forget_tx_meters(r);
+    return_power(r);
     return true;
 }
 
@@ -1047,14 +1089,39 @@ static void do_unkey(struct radio *r)
     r->unkey_retry_at = now_ms() + UNKEY_RETRY_MS;
 }
 
-static bool do_key(struct radio *r)
+static bool lend_power(struct radio *r, int64_t percent)
 {
+    value_t val;
+
+    if (!get_level(r, P_DRIVE, RIG_LEVEL_RFPOWER, &val) || !isfinite(val.f))
+    {
+        return false;
+    }
+
+    /* Even if the next step fails: it may have arrived. */
+    r->own_power = val.f;
+    r->power_lent = true;
+    return set_percent(r, RIG_LEVEL_RFPOWER, percent);
+}
+
+static bool do_key(struct radio *r, const struct radio_req *req)
+{
+    /* Never on the air with a power nobody asked for. */
+    if (!return_power(r) || (req->b >= 0 && !lend_power(r, req->b)))
+    {
+        return_power(r);
+        return false;
+    }
+
     /* From here on tcid owes the radio an unkey, even if this fails: the
      * command may have arrived and only its answer been lost. */
     r->keyed = true;
     r->keyed_at = now_ms();
 
-    if (!worked(r, rig_set_ptt(r->rig, RIG_VFO_CURR, RIG_PTT_ON), "key"))
+    /* Some radios take the audio from their data input when told this way. For
+     * all others Hamlib makes it a plain "on". */
+    if (!worked(r, rig_set_ptt(r->rig, RIG_VFO_CURR,
+                               req->a ? RIG_PTT_ON_DATA : RIG_PTT_ON), "key"))
     {
         pthread_mutex_lock(&r->lock);
         r->want_unkey = true;
@@ -1113,7 +1180,12 @@ static void do_request(struct radio *r, const struct radio_req *req)
         break;
 
     case REQ_KEY:
-        ok = do_key(r);
+        ok = do_key(r, req);
+        break;
+
+    case REQ_TUNE_POWER:
+        ok = r->power_lent && r->keyed
+             && set_percent(r, RIG_LEVEL_RFPOWER, req->a);
         break;
 
     case REQ_CW_SEND:
@@ -1134,22 +1206,23 @@ static void do_request(struct radio *r, const struct radio_req *req)
 
 /* ---- the link ---- */
 
-static bool make_rig(struct radio *r, char *err, size_t errlen)
+RIG *radio_make_rig(const struct radio_config *cfg, char *err, size_t errlen)
 {
+    RIG *rig;
     char speed[16];
     int i;
 
-    r->rig = rig_init((rig_model_t) r->cfg.model);
+    rig = rig_init((rig_model_t) cfg->model);
 
-    if (!r->rig)
+    if (!rig)
     {
-        snprintf(err, errlen, "Hamlib has no radio model %d", r->cfg.model);
-        return false;
+        snprintf(err, errlen, "Hamlib has no radio model %d", cfg->model);
+        return NULL;
     }
 
-    snprintf(speed, sizeof(speed), "%d", r->cfg.speed);
+    snprintf(speed, sizeof(speed), "%d", cfg->speed);
 
-    for (i = -3; i < r->cfg.n_conf; i++)
+    for (i = -3; i < cfg->n_conf; i++)
     {
         char name[128];
         const char *value;
@@ -1164,18 +1237,18 @@ static bool make_rig(struct radio *r, char *err, size_t errlen)
         else if (i == -2)
         {
             snprintf(name, sizeof(name), "rig_pathname");
-            value = r->cfg.device;
+            value = cfg->device;
         }
         else if (i == -1)
         {
             snprintf(name, sizeof(name), "serial_speed");
-            value = r->cfg.speed ? speed : "";
+            value = cfg->speed ? speed : "";
         }
         else
         {
             char *eq;
 
-            snprintf(name, sizeof(name), "%s", r->cfg.conf[i]);
+            snprintf(name, sizeof(name), "%s", cfg->conf[i]);
             eq = strchr(name, '=');
             *eq = '\0';         /* config.c checked it is there */
             value = eq + 1;
@@ -1186,10 +1259,10 @@ static bool make_rig(struct radio *r, char *err, size_t errlen)
             continue;
         }
 
-        token = rig_token_lookup(r->rig, name);
+        token = rig_token_lookup(rig, name);
 
         if (token == RIG_CONF_END
-                || rig_set_conf(r->rig, token, value) != RIG_OK)
+                || rig_set_conf(rig, token, value) != RIG_OK)
         {
             if (i == -3)
             {
@@ -1197,14 +1270,19 @@ static bool make_rig(struct radio *r, char *err, size_t errlen)
             }
 
             snprintf(err, errlen, "model %d does not accept %s = %s",
-                     r->cfg.model, name, value);
-            rig_cleanup(r->rig);
-            r->rig = NULL;
-            return false;
+                     cfg->model, name, value);
+            rig_cleanup(rig);
+            return NULL;
         }
     }
 
-    return true;
+    return rig;
+}
+
+static bool make_rig(struct radio *r, char *err, size_t errlen)
+{
+    r->rig = radio_make_rig(&r->cfg, err, errlen);
+    return r->rig != NULL;
 }
 
 static void lost(struct radio *r)
@@ -1634,6 +1712,14 @@ static void *radio_thread(void *arg)
         else if (r->step > 0 || now >= r->cycle_at)
         {
             pthread_mutex_unlock(&r->lock);
+
+            /* The operator ended a tune carrier at the radio, or the last try
+             * failed. */
+            if (r->step == 0 && r->power_lent && !r->keyed)
+            {
+                return_power(r);
+            }
+
             poll_step(r);
             pthread_mutex_lock(&r->lock);
         }
@@ -1660,6 +1746,12 @@ static void *radio_thread(void *arg)
         }
 
         rig_close(r->rig);
+    }
+
+    if (r->power_lent)
+    {
+        log_msg(LOG_ERROR, "%s: stopped without putting the power back to "
+                "%.0f%%", r->info.name, r->own_power * 100.0);
     }
 
     if (r->keyed)

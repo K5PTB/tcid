@@ -25,12 +25,25 @@
 #include <hamlib/rig.h>
 
 #include "config.h"
+#include "radio.h"
 #include "server.h"
+#include "sound.h"
 #include "util.h"
 
 #ifndef TCID_VERSION
 #define TCID_VERSION "0.0"
 #endif
+
+/* Options without a letter */
+enum
+{
+    OPT_AUDIO = 256,
+    OPT_AUDIO_IN,
+    OPT_AUDIO_OUT,
+    OPT_LIST_AUDIO
+};
+
+#define LETTERS "f:m:r:s:c:p:P:d:D:C:T:t:LlvVh"
 
 static const struct option options[] =
 {
@@ -38,7 +51,17 @@ static const struct option options[] =
     { "model",        required_argument, NULL, 'm' },
     { "rig-file",     required_argument, NULL, 'r' },
     { "serial-speed", required_argument, NULL, 's' },
+    { "civaddr",      required_argument, NULL, 'c' },
+    { "ptt-file",     required_argument, NULL, 'p' },
+    { "ptt-type",     required_argument, NULL, 'P' },
+    { "dcd-file",     required_argument, NULL, 'd' },
+    { "dcd-type",     required_argument, NULL, 'D' },
     { "set-conf",     required_argument, NULL, 'C' },
+    { "show-conf",    no_argument,       NULL, 'L' },
+    { "audio",        required_argument, NULL, OPT_AUDIO },
+    { "audio-in",     required_argument, NULL, OPT_AUDIO_IN },
+    { "audio-out",    required_argument, NULL, OPT_AUDIO_OUT },
+    { "list-audio",   no_argument,       NULL, OPT_LIST_AUDIO },
     { "listen-addr",  required_argument, NULL, 'T' },
     { "port",         required_argument, NULL, 't' },
     { "list",         no_argument,       NULL, 'l' },
@@ -57,7 +80,17 @@ static void usage(void)
            "  -m, --model NUMBER       Hamlib model number\n"
            "  -r, --rig-file DEVICE    serial port or host:port of the radio\n"
            "  -s, --serial-speed BAUD  serial port speed\n"
+           "  -c, --civaddr ID         CI-V address (Icom)\n"
+           "  -p, --ptt-file DEVICE    separate port for PTT\n"
+           "  -P, --ptt-type TYPE      how to key: RIG, RTS, DTR, CM108...\n"
+           "  -d, --dcd-file DEVICE    separate port for squelch (DCD)\n"
+           "  -D, --dcd-type TYPE      how to read it: RIG, DSR, CTS...\n"
            "  -C, --set-conf NAME=VAL  any other Hamlib setting (repeatable)\n"
+           "  -L, --show-conf          list the Hamlib settings of the model\n"
+           "      --audio NAME         the radio's sound device, in and out\n"
+           "      --audio-in NAME      only the one to receive from\n"
+           "      --audio-out NAME     only the one to transmit to\n"
+           "      --list-audio         list the sound devices\n"
            "  -T, --listen-addr ADDR   \"local\" (default), \"all\", or one "
            "address\n"
            "  -t, --port NUMBER        TCP port (default 50002)\n"
@@ -77,6 +110,32 @@ static int print_model(const struct rig_caps *caps, rig_ptr_t data)
     return 1;
 }
 
+static int print_setting(const struct confparams *p, rig_ptr_t data)
+{
+    char value[256] = "";
+
+    rig_get_conf2(data, p->token, value, sizeof(value));
+    printf("%s: \"%s\"\n    %s\n", p->name, value, p->tooltip ? p->tooltip : "");
+    return 1;
+}
+
+/* As they are with the options and the settings file applied. */
+static int show_settings(const struct radio_config *cfg)
+{
+    char err[512];
+    RIG *rig = radio_make_rig(cfg, err, sizeof(err));
+
+    if (!rig)
+    {
+        log_msg(LOG_ERROR, "%s", err);
+        return 2;
+    }
+
+    rig_token_foreach(rig, print_setting, rig);
+    rig_cleanup(rig);
+    return 0;
+}
+
 static void on_signal(int sig)
 {
     (void) sig;
@@ -88,7 +147,10 @@ int main(int argc, char *argv[])
     static struct config cfg;
     const char *key;
     char err[512];
+    char setting[300];
+    const char *value;
     bool for_radio;
+    bool show = false;
     int verbose = 0;
     int c;
 
@@ -96,7 +158,7 @@ int main(int argc, char *argv[])
     rig_set_debug(RIG_DEBUG_NONE);
 
     /* The file first, so that options override it wherever they stand. */
-    while ((c = getopt_long(argc, argv, "f:m:r:s:C:T:t:lvVh", options, NULL))
+    while ((c = getopt_long(argc, argv, LETTERS, options, NULL))
             != -1)
     {
         if (c == '?')
@@ -119,13 +181,55 @@ int main(int argc, char *argv[])
 
     optind = 1;
 
-    while ((c = getopt_long(argc, argv, "f:m:r:s:C:T:t:lvVh", options, NULL))
+    while ((c = getopt_long(argc, argv, LETTERS, options, NULL))
             != -1)
     {
+        const char *hamlib = NULL;
+
         for_radio = true;
 
         switch (c)
         {
+        case 'c':
+            hamlib = "civaddr";
+            break;
+
+        case 'p':
+            hamlib = "ptt_pathname";
+            break;
+
+        case 'P':
+            hamlib = "ptt_type";
+            break;
+
+        case 'd':
+            hamlib = "dcd_pathname";
+            break;
+
+        case 'D':
+            hamlib = "dcd_type";
+            break;
+
+        case OPT_AUDIO:
+            key = "audio";
+            break;
+
+        case OPT_AUDIO_IN:
+            key = "audio_in";
+            break;
+
+        case OPT_AUDIO_OUT:
+            key = "audio_out";
+            break;
+
+        case OPT_LIST_AUDIO:
+            sound_list(stdout);
+            return 0;
+
+        case 'L':
+            show = true;
+            continue;
+
         case 'm':
             key = "model";
             break;
@@ -175,8 +279,17 @@ int main(int argc, char *argv[])
             continue;
         }
 
+        value = optarg;
+
+        if (hamlib)
+        {
+            key = "hamlib";
+            snprintf(setting, sizeof(setting), "%s=%s", hamlib, optarg);
+            value = setting;
+        }
+
         if (!config_set(&cfg, for_radio ? config_first_radio(&cfg) : NULL, key,
-                        optarg, err, sizeof(err)))
+                        value, err, sizeof(err)))
         {
             log_msg(LOG_ERROR, "%s", err);
             return 2;
@@ -187,6 +300,11 @@ int main(int argc, char *argv[])
     {
         log_msg(LOG_ERROR, "%s", err);
         return 2;
+    }
+
+    if (show)
+    {
+        return show_settings(&cfg.radio[0]);
     }
 
     if (verbose)

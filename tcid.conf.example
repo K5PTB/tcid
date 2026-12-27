@@ -22,6 +22,13 @@ model = 1
 #device = /dev/cu.SLAB_USBtoUART
 #speed = 19200
 
+# The radio's sound device, or part of its name: "tcid --list-audio" lists them.
+# Without one tcid carries no audio.
+#audio = USB Audio CODEC
+# Or separately, if the names differ: from the radio, and to its transmitter.
+#audio_in = AetherSDR DAX 1
+#audio_out = AetherSDR TX
+
 # How often to ask the radio for its frequency, mode and meters, in
 # milliseconds.
 #poll = 200

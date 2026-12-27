@@ -254,6 +254,69 @@ static void add_param(struct proto *p, struct text *t, int r, enum param param)
     }
 }
 
+static bool tuning(const struct proto *p, int r)
+{
+    /* Until the radio has confirmed the unkey, it is still on the air. */
+    return p->tx.kind == TX_TUNE && p->tx.radio == r
+           && (p->tx.phase == TX_ON
+               || (p->tx.phase == TX_UNKEYING && p->tune_told[r]));
+}
+
+static bool can_tune(const struct proto *p, int r)
+{
+    return p->radio[r].info->can_tx && p->radio[r].sound_ready;
+}
+
+/* Only where it means something: a radio whose power can't be changed tunes
+ * with what is set on it. */
+static void add_tune_drive(struct proto *p, struct text *t, int r)
+{
+    struct pval drive = rstate_get(p->radio[r].state, P_DRIVE);
+
+    if (can_tune(p, r) && p->radio[r].info->can_tune_power
+            && (p->tune_drive[r] >= 0 || drive.known))
+    {
+        add(t, "tune_drive:%d,%d;", r,
+            p->tune_drive[r] >= 0 ? p->tune_drive[r] : (int) drive.a);
+    }
+}
+
+static void add_audio(struct proto *p, struct text *t, unsigned client,
+                      const char *name)
+{
+    struct audio_client *c = p->audio ? audio_find(p->audio, client) : NULL;
+
+    if (!c)
+    {
+        return;
+    }
+
+    if (!name || strcmp(name, "audio_samplerate") == 0)
+    {
+        add(t, "audio_samplerate:%d;", c->rate);
+    }
+
+    if (!name || strcmp(name, "audio_stream_sample_type") == 0)
+    {
+        add(t, "audio_stream_sample_type:%s;", sample_format_name(c->format));
+    }
+
+    if (!name || strcmp(name, "audio_stream_channels") == 0)
+    {
+        add(t, "audio_stream_channels:%d;", c->channels);
+    }
+
+    if (!name || strcmp(name, "audio_stream_samples") == 0)
+    {
+        add(t, "audio_stream_samples:%d;", audio_samples(c));
+    }
+
+    if (!name || strcmp(name, "tx_stream_audio_buffering") == 0)
+    {
+        add(t, "tx_stream_audio_buffering:%d;", c->buffer_ms);
+    }
+}
+
 static void add_trx(struct proto *p, struct text *t, int r)
 {
     add(t, "trx:%d,%s;", r, ON_OFF(rstate_on(p->radio[r].state, P_TRX)));
@@ -350,11 +413,13 @@ static void send_greeting(struct proto *p, unsigned client)
         }
 
         add_trx(p, &t, r);
-        add(&t, "tune:%d,false;", r);
+        add(&t, "tune:%d,%s;", r, ON_OFF(tuning(p, r)));
+        add_tune_drive(p, &t, r);
         send_to(p, client, &t);
     }
 
     text_init(&t);
+    add_audio(p, &t, client, NULL);
 
     if (tx_frequency(p))
     {
@@ -381,6 +446,51 @@ static bool request(struct proto *p, int r, enum req_kind kind, unsigned client)
     req.param = P_TRX;
     req.client = client;
     return submit(p, r, &req);
+}
+
+static bool on_air(struct proto *p)
+{
+    int r;
+
+    for (r = 0; r < p->n_radios; r++)
+    {
+        if (rstate_on(p->radio[r].state, P_TRX))
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+/* False if someone else is transmitting, or the radio is too busy. */
+static bool key(struct proto *p, int r, unsigned client, enum tx_kind kind,
+                enum tx_source source)
+{
+    bool already = p->tx.phase == TX_KEYING || p->tx.phase == TX_ON;
+    struct radio_req req;
+
+    if (!txlock_key(&p->tx, client, r, kind, on_air(p)) || already)
+    {
+        return false;
+    }
+
+    p->source = source;
+    memset(&req, 0, sizeof(req));
+    req.kind = REQ_KEY;
+    req.param = P_TRX;
+    req.client = client;
+    req.a = source != TXS_RADIO;
+    req.b = kind == TX_TUNE && p->radio[r].info->can_tune_power
+            ? p->tune_drive[r] : -1;
+
+    if (!submit(p, r, &req))
+    {
+        txlock_keyed(&p->tx, r, false);
+        return false;
+    }
+
+    return true;
 }
 
 /* A parameter someone else is changing can't be taken over until they have
@@ -438,19 +548,78 @@ static void unkey(struct proto *p, int r, unsigned client)
     request(p, r, REQ_UNKEY, client);
 }
 
-static bool on_air(struct proto *p)
+static bool sound_ready(const struct proto *p, int r)
 {
-    int r;
+    const struct proto_radio *radio = &p->radio[r];
 
-    for (r = 0; r < p->n_radios; r++)
+    return radio->sound_ready && radio->sound_ready(radio->sound);
+}
+
+/* A steady carrier: a tone from tcid, in any mode that passes it. */
+static void cmd_tune(struct proto *p, unsigned client, int r,
+                     const struct tci_cmd *cmd)
+{
+    struct pval mode = rstate_get(p->radio[r].state, P_MODE);
+    struct text t;
+
+    if (cmd->argc >= 2)
     {
-        if (rstate_on(p->radio[r].state, P_TRX))
+        if (!tci_arg_bool(cmd, 1))
         {
-            return true;
+            /* Not a transmission of another kind: that isn't tuning. */
+            if (p->tx.phase != TX_FREE && p->tx.kind == TX_TUNE
+                    && p->tx.radio == r)
+            {
+                unkey(p, r, client);
+                return;
+            }
+        }
+        else if (can_tune(p, r) && sound_ready(p, r)
+                 && rstate_on(p->radio[r].state, P_TX_ENABLE)
+                 && !(mode.known && map_mode_is_cw((rmode_t) mode.a))
+                 && key(p, r, client, TX_TUNE, TXS_TONE))
+        {
+            return;
         }
     }
 
-    return false;
+    text_init(&t);
+    add(&t, "tune:%d,%s;", r, ON_OFF(tuning(p, r)));
+    send_to(p, client, &t);
+}
+
+static void cmd_tune_drive(struct proto *p, unsigned client, int r,
+                           const struct tci_cmd *cmd)
+{
+    struct text t;
+    int64_t percent;
+
+    text_init(&t);
+
+    if (tci_arg_int(cmd, 1, &percent) && percent >= 0 && percent <= 100
+            && can_tune(p, r) && p->radio[r].info->can_tune_power)
+    {
+        struct radio_req req;
+
+        p->tune_drive[r] = (int) percent;
+        add_tune_drive(p, &t, r);
+        send_all(p, &t);
+
+        if (tuning(p, r))
+        {
+            memset(&req, 0, sizeof(req));
+            req.kind = REQ_TUNE_POWER;
+            req.param = P_DRIVE;
+            req.a = percent;
+            req.client = client;
+            submit(p, r, &req);
+        }
+
+        return;
+    }
+
+    add_tune_drive(p, &t, r);
+    send_to(p, client, &t);
 }
 
 static void cmd_trx(struct proto *p, unsigned client, int r,
@@ -469,28 +638,16 @@ static void cmd_trx(struct proto *p, unsigned client, int r,
             return;
         }
 
-        /* A client that names its own audio as the source has none to give:
-         * tcid carries no audio yet, and keying anyway would put the
-         * microphone on the air. */
-        if (rstate_on(p->radio[r].state, P_TX_ENABLE)
-                && !(cmd->argc >= 3 && strcasecmp(cmd->argv[2], "tci") == 0))
-        {
-            bool already = p->tx.phase == TX_KEYING || p->tx.phase == TX_ON;
+        /* A client that names its own audio as the source needs a sound
+         * device to send it to. Keying without one would put the microphone
+         * on the air. */
+        bool tci = cmd->argc >= 3 && strcasecmp(cmd->argv[2], "tci") == 0;
 
-            if (txlock_key(&p->tx, client, r, TX_PTT, on_air(p)))
-            {
-                if (already || request(p, r, REQ_KEY, client))
-                {
-                    if (!already)
-                    {
-                        return;
-                    }
-                }
-                else
-                {
-                    txlock_keyed(&p->tx, r, false);
-                }
-            }
+        if (rstate_on(p->radio[r].state, P_TX_ENABLE)
+                && (!tci || sound_ready(p, r))
+                && key(p, r, client, TX_PTT, tci ? TXS_CLIENT : TXS_RADIO))
+        {
+            return;             /* the answer comes from the radio */
         }
     }
 
@@ -563,6 +720,52 @@ static void cw_stop(struct proto *p, unsigned client)
 
 /* ---- commands ---- */
 
+/* How this client wants its audio. It hears what it got. */
+static void cmd_audio(struct proto *p, unsigned client,
+                      const struct tci_cmd *cmd)
+{
+    struct audio_client *c = p->audio ? audio_find(p->audio, client) : NULL;
+    const char *name = cmd->name;
+    struct text t;
+    int64_t n;
+
+    if (!c)
+    {
+        return;
+    }
+
+    if (strcmp(name, "audio_stream_sample_type") == 0)
+    {
+        if (cmd->argc >= 1)
+        {
+            audio_set_format(c, cmd->argv[0]);
+        }
+    }
+    else if (tci_arg_int(cmd, 0, &n))
+    {
+        if (strcmp(name, "audio_samplerate") == 0)
+        {
+            audio_set_rate(c, n);
+        }
+        else if (strcmp(name, "audio_stream_channels") == 0)
+        {
+            audio_set_channels(c, n);
+        }
+        else if (strcmp(name, "audio_stream_samples") == 0)
+        {
+            audio_set_samples(c, n);
+        }
+        else if (strcmp(name, "tx_stream_audio_buffering") == 0)
+        {
+            audio_set_buffering(c, n);
+        }
+    }
+
+    text_init(&t);
+    add_audio(p, &t, client, name);
+    send_to(p, client, &t);
+}
+
 /* Commands without a receiver number. True if `cmd` was one. */
 static bool global_command(struct proto *p, unsigned client,
                            const struct tci_cmd *cmd, int64_t now)
@@ -572,11 +775,8 @@ static bool global_command(struct proto *p, unsigned client,
         /* Nothing in a Hamlib radio answers to these. */
         "cw_terminal", "keyer", "spot", "spot_delete", "spot_clear",
         "set_in_focus", "hw_sensors_enable", "cw_macros_delay",
-        /* Streams come with audio support. */
-        "iq_samplerate", "iq_start", "iq_stop", "audio_samplerate",
-        "audio_start", "audio_stop", "audio_stream_sample_type",
-        "audio_stream_channels", "audio_stream_samples",
-        "tx_stream_audio_buffering", "line_out_start", "line_out_stop",
+        "iq_samplerate", "iq_start", "iq_stop", "line_out_start",
+        "line_out_stop",
         "line_out_recorder_start", "line_out_recorder_save",
         "line_out_recorder_break",
     };
@@ -686,6 +886,12 @@ static bool global_command(struct proto *p, unsigned client,
             c->tx_interval = (int) ms;
             c->tx_due = now;
         }
+    }
+    else if (strcmp(name, "audio_samplerate") == 0
+             || strncmp(name, "audio_stream_", 13) == 0
+             || strcmp(name, "tx_stream_audio_buffering") == 0)
+    {
+        cmd_audio(p, client, cmd);
     }
     else
     {
@@ -910,10 +1116,22 @@ static void receiver_command(struct proto *p, unsigned client,
     }
     else if (strcmp(name, "tune") == 0)
     {
-        /* A steady carrier needs tcid to send a tone: not until it has
-         * audio. */
-        add(&t, "tune:%d,false;", r);
-        send_to(p, client, &t);
+        cmd_tune(p, client, r, cmd);
+    }
+    else if (strcmp(name, "tune_drive") == 0)
+    {
+        cmd_tune_drive(p, client, r, cmd);
+    }
+    else if (strcmp(name, "audio_start") == 0
+             || strcmp(name, "audio_stop") == 0)
+    {
+        struct audio_client *c = p->audio ? audio_find(p->audio, client)
+                                 : NULL;
+
+        if (c)
+        {
+            audio_rx_enable(c, r, strcmp(name, "audio_start") == 0);
+        }
     }
     else if (strcmp(name, "cw_macros") == 0)
     {
@@ -945,6 +1163,7 @@ void proto_init(struct proto *p,
     p->send_arg = send_arg;
     p->cw_empty_sent = true;
     txlock_init(&p->tx);
+    memset(p->tune_drive, -1, sizeof(p->tune_drive));
 }
 
 void proto_add_radio(struct proto *p, const struct proto_radio *radio)
@@ -967,6 +1186,12 @@ bool proto_connect(struct proto *p, unsigned client, int64_t now)
         {
             memset(&p->client[i], 0, sizeof(p->client[i]));
             p->client[i].id = client;
+
+            if (p->audio)
+            {
+                audio_connect(p->audio, client);
+            }
+
             send_greeting(p, client);
             return true;
         }
@@ -985,6 +1210,11 @@ void proto_disconnect(struct proto *p, unsigned client)
     }
 
     c->id = 0;
+
+    if (p->audio)
+    {
+        audio_disconnect(p->audio, client);
+    }
 
     if (txlock_owner(&p->tx) == client && p->tx.phase != TX_UNKEYING)
     {
@@ -1064,13 +1294,19 @@ void proto_event(struct proto *p, int r, const struct radio_event *ev,
         break;
 
     case REQ_KEY:
+        if (!ev->ok && p->tx.phase == TX_KEYING && p->tx.kind == TX_TUNE)
+        {
+            add(&t, "tune:%d,false;", r);
+        }
+
         txlock_keyed(&p->tx, r, ev->ok);
 
         if (!rstate_is_dirty(s, P_TRX))
         {
             add_trx(p, &t, r);
-            send_to(p, ev->client, &t);
         }
+
+        send_to(p, ev->client, &t);
 
         break;
 
@@ -1088,6 +1324,9 @@ void proto_event(struct proto *p, int r, const struct radio_event *ev,
             send_to(p, ev->client, &t);
         }
 
+        break;
+
+    case REQ_TUNE_POWER:
         break;
 
     case REQ_CW_SEND:
@@ -1186,6 +1425,17 @@ void proto_tick(struct proto *p, int64_t now)
     int r;
     int i;
 
+    /* Not one sample of silence more than needed if the sound device is
+     * pulled out. */
+    if ((p->tx.phase == TX_KEYING || p->tx.phase == TX_ON)
+            && p->tx.kind != TX_CW && p->source != TXS_RADIO
+            && !sound_ready(p, p->tx.radio))
+    {
+        log_msg(LOG_ERROR, "the sound device stopped while transmitting: "
+                "unkeying");
+        unkey(p, p->tx.radio, 0);
+    }
+
     for (r = 0; r < p->n_radios; r++)
     {
         uint32_t dirty = rstate_take_dirty(p->radio[r].state)
@@ -1218,6 +1468,12 @@ void proto_tick(struct proto *p, int64_t now)
 
         p->seen[r] |= dirty;
 
+        if (tuning(p, r) != p->tune_told[r])
+        {
+            p->tune_told[r] = tuning(p, r);
+            add(&t, "tune:%d,%s;", r, ON_OFF(p->tune_told[r]));
+        }
+
         send_all(p, &t);
     }
 
@@ -1247,6 +1503,20 @@ void proto_tick(struct proto *p, int64_t now)
             tick_sensors(p, &p->client[i], now);
         }
     }
+}
+
+enum tx_source proto_tx_source(const struct proto *p, unsigned *client,
+                               int *radio)
+{
+    *client = p->tx.client;
+    *radio = p->tx.radio;
+    return p->tx.phase == TX_ON && p->tx.kind != TX_CW ? p->source : TXS_RADIO;
+}
+
+bool proto_busy(const struct proto *p, int radio)
+{
+    return (p->tx.phase != TX_FREE && p->tx.radio == radio)
+           || rstate_on(p->radio[radio].state, P_TRX);
 }
 
 unsigned proto_tx_client(const struct proto *p)

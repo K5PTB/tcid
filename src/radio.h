@@ -26,6 +26,7 @@ struct radio_info
     rmode_t modes;
     bool can_tx;
     bool can_cw_text;
+    bool can_tune_power;        /* its power can be changed and put back */
     int channels;               /* 2 when both VFOs can be used directly */
     bool can_set[P_COUNT];
     bool can_get[P_COUNT];
@@ -34,7 +35,9 @@ struct radio_info
 enum req_kind
 {
     REQ_SET,                    /* param = a, b */
-    REQ_KEY,
+    REQ_KEY,                    /* a = audio comes from the computer; b = power in
+                                 * percent until the unkey, or -1 */
+    REQ_TUNE_POWER,             /* a = new power for a REQ_KEY that set one */
     REQ_UNKEY,                  /* goes ahead of everything else */
     REQ_CW_SEND,                /* text */
     REQ_CW_STOP
@@ -69,6 +72,10 @@ struct radio_event
 };
 
 struct radio;
+
+/* A Hamlib handle with the settings applied, not opened. NULL, with a reason
+ * in `err`, if Hamlib doesn't know the model or a setting. */
+RIG *radio_make_rig(const struct radio_config *cfg, char *err, size_t errlen);
 
 /* `notify` is called on the radio's thread when there is an event to
  * collect. NULL, with a reason in `err`, if Hamlib doesn't know the model or

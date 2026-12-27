@@ -19,6 +19,15 @@ class Refused(Exception):
     pass
 
 
+class Header:
+    FIELDS = ("receiver", "rate", "format", "codec", "crc", "length", "type",
+              "channels", "count")
+
+    def __init__(self, data):
+        for name, value in zip(self.FIELDS, struct.unpack("<9I", data[:36])):
+            setattr(self, name, value)
+
+
 class TciClient:
     """Speaks WebSocket by hand, so that a test can also misbehave."""
 
@@ -30,6 +39,8 @@ class TciClient:
         self.log = []           # every command received, in order
         self.answer_pings = True
         self.pings = 0
+        self.frames = []        # every binary message: (time, header, data)
+        self.on_chrono = None   # called with the header of each TX_CHRONO
         lines = [
             "GET / HTTP/1.1",
             "Host: %s" % (host_header or "%s:%d" % (host, port)),
@@ -78,6 +89,13 @@ class TciClient:
     def send_binary(self, data):
         self._frame(2, data)
 
+    def send_audio(self, h, samples):
+        """Answers a TX_CHRONO with float32 samples."""
+        self.send_binary(struct.pack("<9I", h.receiver, h.rate, 3, 0, 0,
+                                     len(samples), 2, h.channels, 0)
+                         + bytes(28)
+                         + struct.pack("<%df" % len(samples), *samples))
+
     def _pump(self, timeout):
         """Reads what is there. False if nothing came in time."""
         if self._parse():
@@ -121,6 +139,11 @@ class TciClient:
                 parts = self.text.split(";")
                 self.text = parts.pop()
                 self.log += parts
+            elif opcode == 2:
+                h = Header(payload)
+                self.frames.append((time.monotonic(), h, payload[64:]))
+                if h.type == 3 and self.on_chrono:
+                    self.on_chrono(h)
             elif opcode == 8:
                 raise Closed()
             elif opcode == 9:

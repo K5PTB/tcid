@@ -22,6 +22,8 @@ struct radio_config
     char device[256];
     int speed;                  /* 0 = the driver's default */
     int poll_ms;
+    char audio_in[256];         /* sound devices, "" = none */
+    char audio_out[256];
     int n_conf;                 /* other Hamlib settings, "name=value" */
     char conf[MAX_CONF][128];
 };

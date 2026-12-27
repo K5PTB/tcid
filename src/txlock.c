@@ -88,7 +88,7 @@ void txlock_unkeyed(struct txlock *l, int radio)
 void txlock_radio_off(struct txlock *l, int radio)
 {
     /* Between CW words the radio drops to receive; that isn't the end. */
-    if (l->phase == TX_ON && l->kind == TX_PTT && l->radio == radio)
+    if (l->phase == TX_ON && l->kind != TX_CW && l->radio == radio)
     {
         txlock_init(l);
     }

@@ -32,12 +32,28 @@ elseif(TCID_SANITIZE_THREAD)
   add_link_options(-fsanitize=thread)
 endif()
 
+# Sound devices. The parts of miniaudio that tcid doesn't use are left out; it
+# loads the system's sound libraries itself when it runs.
+add_library(miniaudio STATIC third_party/miniaudio/miniaudio.c)
+target_include_directories(miniaudio SYSTEM PUBLIC third_party/miniaudio)
+target_compile_definitions(miniaudio PUBLIC
+  MA_NO_DECODING MA_NO_ENCODING MA_NO_GENERATION MA_NO_RESOURCE_MANAGER
+  MA_NO_NODE_GRAPH MA_NO_ENGINE MA_ENABLE_ONLY_SPECIFIC_BACKENDS
+  MA_ENABLE_COREAUDIO MA_ENABLE_WASAPI MA_ENABLE_ALSA MA_ENABLE_PULSEAUDIO)
+target_compile_options(miniaudio PRIVATE -w)
+target_link_libraries(miniaudio PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
+if(UNIX)
+  target_link_libraries(miniaudio PUBLIC m)
+endif()
+
 # Everything but the network and main(), so that the tests can use it.
 add_library(tcidcore STATIC
-  src/config.c src/cw.c src/map.c src/origin.c src/proto.c src/radio.c
-  src/state.c src/tci.c src/txlock.c src/util.c)
+  src/audio.c src/config.c src/cw.c src/map.c src/origin.c src/proto.c
+  src/radio.c src/resample.c src/sound.c src/state.c src/stream.c src/tci.c
+  src/txlock.c src/util.c)
 target_include_directories(tcidcore PUBLIC src)
-target_link_libraries(tcidcore PUBLIC PkgConfig::HAMLIB Threads::Threads)
+target_link_libraries(tcidcore PUBLIC PkgConfig::HAMLIB Threads::Threads
+  miniaudio)
 if(UNIX)
   target_link_libraries(tcidcore PUBLIC m)
 endif()

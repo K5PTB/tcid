@@ -115,6 +115,24 @@ bool config_set(struct config *c, struct radio_config *r, const char *key,
         return number(key, value, 1, 4000000, &r->speed, err, errlen);
     }
 
+    if (strcasecmp(key, "audio") == 0)
+    {
+        return text(key, value, r->audio_in, sizeof(r->audio_in), err, errlen)
+               && text(key, value, r->audio_out, sizeof(r->audio_out), err,
+                       errlen);
+    }
+
+    if (strcasecmp(key, "audio_in") == 0)
+    {
+        return text(key, value, r->audio_in, sizeof(r->audio_in), err, errlen);
+    }
+
+    if (strcasecmp(key, "audio_out") == 0)
+    {
+        return text(key, value, r->audio_out, sizeof(r->audio_out), err,
+                    errlen);
+    }
+
     if (strcasecmp(key, "poll") == 0)
     {
         return number(key, value, 20, 10000, &r->poll_ms, err, errlen);

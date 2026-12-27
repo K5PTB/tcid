@@ -17,12 +17,15 @@ struct fake
     struct radio_req req[MAX_REQ];
     int n;
     bool full;
+    bool sound;                 /* its sound device works */
 };
 
 static struct proto p;
 static struct fake radio[2];
 static char out[4][8192];       /* by client number */
 static int64_t now;
+static struct audio audio;
+static bool with_sound;
 
 static void on_send(void *arg, unsigned client, const char *text)
 {
@@ -45,6 +48,11 @@ static bool on_submit(void *ctx, const struct radio_req *req)
     return true;
 }
 
+static bool is_ready(void *sound)
+{
+    return ((struct fake *) sound)->sound;
+}
+
 static void forget(void)
 {
     memset(out, 0, sizeof(out));
@@ -63,11 +71,16 @@ static void setup(int n_radios)
 
     now = 100000;
     proto_init(&p, on_send, NULL);
+    audio_init(&audio, NULL, NULL);
+    p.audio = with_sound ? &audio : NULL;
 
     for (i = 0; i < n_radios; i++)
     {
         struct fake *f = &radio[i];
-        struct proto_radio pr = { &f->info, &f->state, on_submit, f };
+        struct proto_radio pr =
+        {
+            &f->info, &f->state, on_submit, f, with_sound ? is_ready : NULL, f
+        };
 
         memset(f, 0, sizeof(*f));
         rstate_init(&f->state);
@@ -78,6 +91,7 @@ static void setup(int n_radios)
                         | RIG_MODE_PKTUSB | (i ? RIG_MODE_WFM : 0);
         f->info.can_tx = f->info.can_cw_text = true;
         f->info.channels = 2;
+        f->info.can_tune_power = f->sound = true;
 
         for (k = 0; k < P_COUNT; k++)
         {
@@ -582,6 +596,201 @@ static void test_receiver_numbers(void)
     CHECK(proto_tx_client(&p) == 1);    /* that was the other radio */
 }
 
+static enum tx_source source(void)
+{
+    unsigned client;
+    int r;
+
+    return proto_tx_source(&p, &client, &r);
+}
+
+static void test_audio_commands(void)
+{
+    /* Without a sound device there is no answer: tcid has no audio. */
+    setup(1);
+    say(1, "audio_samplerate:12000;audio_start:0;audio_stream_samples;"
+        "tune_drive:0,10;tune_drive:0;");
+    CHECK_STR(out[1], "");
+    proto_connect(&p, 3, now);
+    CHECK(!strstr(out[3], "audio_") && !strstr(out[3], "tune_drive"));
+
+    with_sound = true;
+    setup(1);
+    proto_connect(&p, 3, now);
+    CHECK(strstr(out[3], "audio_samplerate:48000;audio_stream_sample_type:"
+                 "float32;audio_stream_channels:2;audio_stream_samples:2048;"
+                 "tx_stream_audio_buffering:50;"));
+    CHECK(strstr(out[3], "tune:0,false;tune_drive:0,25;"));
+    forget();
+    say(1, "audio_samplerate:12000;audio_samplerate:44100;audio_samplerate;");
+    CHECK_STR(out[1], "audio_samplerate:12000;audio_samplerate:12000;"
+              "audio_samplerate:12000;");
+    CHECK_STR(out[2], "");      /* it is this client's own */
+    forget();
+    say(1, "audio_stream_sample_type:INT16;audio_stream_channels:7;"
+        "audio_stream_samples;audio_stream_samples:1;"
+        "tx_stream_audio_buffering:150;");
+    CHECK_STR(out[1], "audio_stream_sample_type:int16;audio_stream_channels:2;"
+              "audio_stream_samples:512;audio_stream_samples:100;"
+              "tx_stream_audio_buffering:150;");
+    forget();
+    say(1, "audio_start:0;audio_start:5;");
+    CHECK(audio_wanted(&audio, 0) && !audio_find(&audio, 2)->rx[0].on);
+    say(1, "audio_stop:0;");
+    CHECK(!audio_wanted(&audio, 0));
+    say(1, "audio_start:0;");
+    CHECK_STR(out[1], "");
+    proto_disconnect(&p, 1);
+    CHECK(!audio_wanted(&audio, 0));
+}
+
+static void test_transmit_audio(void)
+{
+    /* Never the microphone instead. */
+    with_sound = false;
+    setup(1);
+    say(1, "trx:0,true,tci;");
+    CHECK(radio[0].n == 0);
+    CHECK_STR(out[1], "trx:0,false;");
+
+    with_sound = true;
+    setup(1);
+    radio[0].sound = false;
+    say(1, "trx:0,true,tci;");
+    CHECK(radio[0].n == 0);
+    CHECK_STR(out[1], "trx:0,false;");
+    radio[0].sound = true;
+
+    say(1, "trx:0,true,TCI;");
+    CHECK(radio[0].n == 1 && radio[0].req[0].kind == REQ_KEY);
+    CHECK(radio[0].req[0].a == 1 && radio[0].req[0].b == -1);
+    CHECK(proto_busy(&p, 0));
+    CHECK(source() == TXS_RADIO);       /* not before the radio is keyed */
+    carry_out(0, true);
+    CHECK(source() == TXS_CLIENT);
+    /* No change of source on the air. */
+    say(1, "trx:0,true;");
+    CHECK(radio[0].n == 0 && source() == TXS_CLIENT);
+    say(2, "trx:0,false;");
+    CHECK(source() == TXS_RADIO);       /* silent before the radio unkeys */
+    carry_out(0, true);
+    CHECK(!proto_busy(&p, 0));
+
+    forget();
+    say(1, "trx:0,true,mic1;");
+    CHECK(radio[0].req[0].a == 0);
+    carry_out(0, true);
+    CHECK(source() == TXS_RADIO);
+    say(1, "trx:0,false;");
+    carry_out(0, true);
+
+    /* The sound device is pulled out on the air. */
+    say(1, "trx:0,true,tci;");
+    carry_out(0, true);
+    radio[0].sound = false;
+    forget();
+    later(30);
+    CHECK(radio[0].n == 1 && radio[0].req[0].kind == REQ_UNKEY);
+    CHECK(source() == TXS_RADIO);
+    carry_out(0, true);
+    /* That doesn't concern the microphone. */
+    say(1, "trx:0,true;");
+    carry_out(0, true);
+    forget();
+    later(30);
+    CHECK(radio[0].n == 0);
+}
+
+static void test_tune(void)
+{
+    with_sound = false;
+    setup(1);
+    say(1, "tune:0,true;");
+    CHECK(radio[0].n == 0);
+    CHECK_STR(out[1], "tune:0,false;");
+
+    with_sound = true;
+    setup(1);
+    say(1, "tune_drive:0;tune_drive:0,10;tune_drive:0,101;");
+    CHECK_STR(out[1], "tune_drive:0,25;tune_drive:0,10;tune_drive:0,10;");
+    CHECK_STR(out[2], "tune_drive:0,10;");
+    CHECK(radio[0].n == 0);     /* nothing is set until it is used */
+    forget();
+    say(1, "tune:0,true;");
+    CHECK(radio[0].n == 1 && radio[0].req[0].kind == REQ_KEY);
+    CHECK(radio[0].req[0].a == 1 && radio[0].req[0].b == 10);
+    CHECK_STR(out[1], "");
+    carry_out(0, true);
+    CHECK(source() == TXS_TONE);
+    later(30);
+    CHECK(strstr(out[1], "tune:0,true;") && strstr(out[2], "tune:0,true;"));
+    forget();
+    say(1, "tune:0;tune:0,true;");
+    CHECK_STR(out[1], "tune:0,true;tune:0,true;");
+    CHECK(radio[0].n == 0);
+    say(2, "tune:0,true;trx:0,true;trx:0,true,tci;");
+    CHECK(radio[0].n == 0 && source() == TXS_TONE);
+    say(1, "tune_drive:0,15;");
+    CHECK(radio[0].n == 1 && radio[0].req[0].kind == REQ_TUNE_POWER
+          && radio[0].req[0].a == 15);
+    forget();
+    say(1, "tune:0,junk;");     /* anything but "true" ends it */
+    CHECK(radio[0].n == 1 && radio[0].req[0].kind == REQ_UNKEY);
+    CHECK(source() == TXS_RADIO);
+    later(30);
+    CHECK(!has(1, "tune:"));    /* not before the radio has confirmed it */
+    carry_out(0, true);
+    later(30);
+    CHECK(strstr(out[1], "tune:0,false;") && strstr(out[2], "tune:0,false;"));
+
+    /* TRX ends it too, and so does the client's leaving. */
+    say(1, "tune:0,true;");
+    carry_out(0, true);
+    forget();
+    say(1, "trx:0,false;");
+    CHECK(radio[0].req[0].kind == REQ_UNKEY);
+    carry_out(0, true);
+    say(1, "tune:0,true;");
+    carry_out(0, true);
+    forget();
+    proto_disconnect(&p, 1);
+    CHECK(radio[0].n == 1 && radio[0].req[0].kind == REQ_UNKEY);
+    carry_out(0, true);
+
+    /* The radio wouldn't. */
+    forget();
+    say(2, "tune:0,true;");
+    carry_out(0, false);
+    CHECK(strstr(out[2], "tune:0,false;"));
+    CHECK(p.tx.phase == TX_FREE);
+
+    /* "tune off" isn't an unkey of something else. */
+    forget();
+    say(2, "trx:0,true;");
+    carry_out(0, true);
+    forget();
+    say(2, "tune:0,false;");
+    CHECK(radio[0].n == 0);
+    CHECK_STR(out[2], "tune:0,false;");
+    say(2, "trx:0,false;");
+    carry_out(0, true);
+
+    /* Not in CW: many radios send no audio there. */
+    rstate_set(&radio[0].state, P_MODE, (int64_t) RIG_MODE_CW, 0);
+    forget();
+    say(2, "tune:0,true;");
+    CHECK(radio[0].n == 0);
+    CHECK_STR(out[2], "tune:0,false;");
+
+    /* A radio whose power can't be put back is tuned with what it has. */
+    setup(1);
+    radio[0].info.can_tune_power = false;
+    say(1, "tune_drive:0,10;tune:0,true;");
+    CHECK_STR(out[1], "");
+    CHECK(radio[0].n == 1 && radio[0].req[0].b == -1);
+    with_sound = false;
+}
+
 int main(void)
 {
     test_greeting();
@@ -597,5 +806,8 @@ int main(void)
     test_sensors();
     test_split();
     test_receiver_numbers();
+    test_audio_commands();
+    test_transmit_audio();
+    test_tune();
     return DONE();
 }

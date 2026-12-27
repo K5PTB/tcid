@@ -14,6 +14,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "audio.h"
 #include "config.h"
 #include "radio.h"
 #include "state.h"
@@ -28,6 +29,9 @@ struct proto_radio
     struct rstate *state;
     bool (*submit)(void *ctx, const struct radio_req *req);
     void *ctx;
+    /* Can audio be sent to its transmitter now? NULL if never. */
+    bool (*sound_ready)(void *sound);
+    void *sound;
 };
 
 struct proto_client
@@ -56,7 +60,12 @@ struct proto
     void (*send)(void *arg, unsigned client, const char *text);
     void *send_arg;
 
+    struct audio *audio;        /* NULL if no radio has a sound device */
+
     struct txlock tx;
+    enum tx_source source;      /* of the transmission `tx` is about */
+    int tune_drive[MAX_RADIOS]; /* percent, -1 = whatever the drive is */
+    bool tune_told[MAX_RADIOS]; /* what clients heard last */
     struct proto_hold hold[MAX_RADIOS][P_COUNT];
     int64_t client_at[MAX_RADIOS];      /* when a client last set anything */
     uint32_t seen[MAX_RADIOS];          /* parameters reported before */
@@ -81,6 +90,12 @@ void proto_event(struct proto *p, int radio, const struct radio_event *ev,
                  int64_t now);
 /* Call every 30 ms: sends changes and meters. */
 void proto_tick(struct proto *p, int64_t now);
+
+/* Where the audio on the air has to come from, once the radio is keyed. */
+enum tx_source proto_tx_source(const struct proto *p, unsigned *client,
+                               int *radio);
+/* Is this radio transmitting, or about to? */
+bool proto_busy(const struct proto *p, int radio);
 
 /* The client that is transmitting, or 0. */
 unsigned proto_tx_client(const struct proto *p);

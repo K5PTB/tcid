@@ -22,6 +22,7 @@ enum tx_phase
 enum tx_kind
 {
     TX_PTT,
+    TX_TUNE,                    /* a steady carrier */
     TX_CW                       /* text the radio's own keyer is sending */
 };
 

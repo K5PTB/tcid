@@ -8,9 +8,12 @@ commands.
 It is being written for [AetherSDR](https://github.com/aethersdr/AetherSDR).
 Other TCI programs should work too.
 
-**Status:** early. It controls one radio and carries no audio yet. It has been
-tested only with Hamlib's simulated radios, on macOS and on a Raspberry Pi 5
-(Debian 13).
+It also carries the radio's audio, both ways, over the same connection. A program
+that uses tcid needs no sound device or virtual audio cable of its own.
+
+**Status:** early. It controls one radio. Control has been tried with a Xiegu
+X6200 and a FLEX-6500, and receive audio with the X6200 on a Raspberry Pi 5
+(Debian 13). Transmit audio has been tested only with simulated radios.
 
 ## Build
 
@@ -35,8 +38,34 @@ Then:
     build/tcid -m 3073 -r /dev/cu.SLAB_USBtoUART -s 19200
     build/tcid -f tcid.conf                         # see tcid.conf.example
 
+The options for the radio's connection have the names `rigctld` gives them,
+including those for a separate PTT port (`-p`, `-P`). `-L` lists every Hamlib
+setting of a model.
+
 Then connect a TCI program to port **50002**. If the radio is off or unplugged,
 tcid keeps trying to reach it.
+
+## Audio
+
+Name the radio's sound device, or enough of the name to tell it apart:
+
+    build/tcid --list-audio
+    build/tcid -m 3073 -r /dev/ttyUSB0 -s 19200 --audio "USB Audio CODEC"
+
+- Use `--audio-in` and `--audio-out` if the two have different names.
+- tcid **never uses the system's default device**. If no device fits the name,
+  or more than one does, it says so and keeps trying.
+- On Linux it opens the sound card itself, so no other program can use the card
+  at the same time, and no other program's sounds can be transmitted.
+- On macOS, the system asks once whether the terminal program may use the
+  microphone. That covers every sound input. If it is refused, tcid receives
+  silence.
+- Levels are set in the system's sound settings (on Linux, `alsamixer`).
+- `--audio dummy` is a simulated device: a 1000 Hz tone comes in.
+
+**Check which input your radio transmits from.** tcid can't see that. Many radios
+use their USB input only in a data mode, and the microphone in plain USB or LSB,
+unless a menu setting changes it (on many Icoms: DATA OFF MOD).
 
 ## Transmitting, and who can connect
 
@@ -60,9 +89,15 @@ tcid adds no commands of its own.
 - **Something the radio can't do** is answered with the radio's real state. If
   there is no real value, there is no answer.
 - **The opening description** leaves out settings the radio doesn't have.
-- **`trx:0,true,tci;` is refused.** It asks to transmit the program's own audio,
-  and tcid has none to send yet.
-- **`tune` is refused.** It means a steady carrier, which needs audio.
+- **`trx:0,true,tci;`** transmits the program's own audio. Without a working sound
+  device it is refused. tcid never uses the microphone instead.
+- **Receive audio** pauses while the radio transmits. Both channels carry the
+  same sound: the left channel of the sound device.
+- **`tune`** sends a 1500 Hz tone at the `tune_drive` power, then puts the
+  radio's own power back. It is refused in CW, and without a sound device. It has
+  no time limit. If the radio's power can't be set, there is no `tune_drive`, and
+  the tone goes out at the power set on the radio.
+- **IQ and line-out streams** are not available.
 - **Filter edges** come from the mode, because Hamlib reports only a width.
 - **`tx_sensors`** has no microphone level (always -100.0), and an SWR of 0.0
   means not known.
@@ -79,7 +114,11 @@ They use only simulated radios. The server tests need Python 3 and Hamlib's
 `rigctld`. One test listens on the network, which can make a firewall ask for
 permission, so it runs only with `TCID_TEST_NETWORK=1` set.
 
+Three of the server tests (`WithPlainRadio`) expect the speed of a newer Hamlib and
+fail with 4.6.2 on Linux, where Hamlib takes several times longer per command.
+
 ## License
 
 GPL-2.0-or-later. The command line follows Hamlib's `rigctld`, by Stephane
-Fillod, Nate Bargmann and the Hamlib Group.
+Fillod, Nate Bargmann and the Hamlib Group. `third_party/miniaudio` is
+[miniaudio](https://miniaud.io) by David Reid, in the public domain or under MIT-0.

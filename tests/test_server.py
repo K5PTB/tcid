@@ -9,10 +9,12 @@
 # Part of tcid, a TCI server for radios supported by Hamlib.
 # SPDX-License-Identifier: GPL-2.0-or-later
 
+import math
 import os
 import re
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -98,6 +100,7 @@ class Radio:
         self.sent = []          # (time, command) from tcid to the radio
         self.unkey_answer = None    # say this to an unkey, and ignore it
         self.ptt_answer = None      # say this when asked about PTT
+        self.refuse = None      # answer commands like this with an error
         self.delay = 0          # seconds the radio takes for a command
         self.cut = False
         self.links = []
@@ -134,6 +137,9 @@ class Radio:
                 time.sleep(self.delay)
                 if self.unkey_answer and is_unkey(line):
                     near.sendall(self.unkey_answer)
+                    continue
+                if self.refuse and re.search(self.refuse, line):
+                    near.sendall(b"RPRT -9\n")
                     continue
                 if self.ptt_answer and re.match(r"^(t|\\get_ptt)\b", line):
                     near.sendall(self.ptt_answer)
@@ -384,6 +390,10 @@ class CommandLine(unittest.TestCase):
                            (["-m", "1", "-C", "nonsense=1"],
                             "does not accept"),
                            (["-m", "1", "stray"], "unexpected argument"),
+                           (["-m", "1", "-P", "nonsense"],
+                            "does not accept ptt_type"),
+                           (["-m", "1", "-D", "nonsense"],
+                            "does not accept dcd_type"),
                            (["-f", "/nonexistent"], "can't read")):
             with self.subTest(args=args):
                 done = self.run_tcid(*args)
@@ -394,6 +404,18 @@ class CommandLine(unittest.TestCase):
         self.assertIn("Dummy", self.run_tcid("-l").stdout)
         self.assertIn("Hamlib", self.run_tcid("-V").stdout)
         self.assertIn("50002", self.run_tcid("-h").stdout)
+
+    def test_connection_options(self):
+        """The ones with rigctld's names reach Hamlib."""
+        out = self.run_tcid("-m", "3073", "-r", "/dev/radio", "-s", "9600",
+                            "-c", "148", "-p", "/dev/ptt", "-P", "RTS",
+                            "-d", "/dev/dcd", "-D", "DSR", "-L").stdout
+        for name, value in (("rig_pathname", "/dev/radio"),
+                            ("serial_speed", "9600"), ("civaddr", "148"),
+                            ("ptt_pathname", "/dev/ptt"), ("ptt_type", "RTS"),
+                            ("dcd_pathname", "/dev/dcd"),
+                            ("dcd_type", "DSR")):
+            self.assertRegex(out, r'(?m)^%s: "%s"$' % (name, value))
 
     def test_port_in_use(self):
         first = Tcid("-m", "1")
@@ -614,6 +636,240 @@ class WithRadio(unittest.TestCase):
         self.assertIn("tx_enable:0,false", c.log)
         self.radio.plug_in()
         c.wait("tx_enable:0,true", timeout=15)
+
+
+def tone_level(samples, hz, rate):
+    """How much of one frequency there is: 1.0 for a full-scale sine."""
+    step = 2 * math.pi * hz / rate
+    real = sum(x * math.cos(step * i) for i, x in enumerate(samples))
+    imag = sum(x * math.sin(step * i) for i, x in enumerate(samples))
+    return 2 * math.hypot(real, imag) / len(samples)
+
+
+POWER = r"^(L|\\set_level)\b.*RFPOWER "
+
+
+class WithSound(unittest.TestCase):
+    """The simulated sound device: a 1000 Hz tone comes in, and what goes out
+    is measured."""
+
+    def setUp(self):
+        if not RIGCTLD:
+            self.skipTest("rigctld not found")
+        self.radio = Radio()
+        self.addCleanup(self.radio.close)
+
+    def start(self, *args, audio="dummy"):
+        tcid = Tcid("-m", "2", "-r", "127.0.0.1:%d" % self.radio.port,
+                    "--audio", audio, *args)
+        self.addCleanup(tcid.stop)
+        return tcid
+
+    def powers(self):
+        return [float(c.split()[-1]) for c in self.radio.commands(POWER)]
+
+    def order(self):
+        """Power changes, keying and unkeying, as the radio got them."""
+        found = []
+        for _, c in list(self.radio.sent):
+            if re.search(POWER, c):
+                found.append(round(float(c.split()[-1]), 3))
+            elif is_key(c):
+                found.append("key")
+            elif is_unkey(c):
+                found.append("unkey")
+        return found
+
+    @staticmethod
+    def play(c, hz=1500.0, level=0.5):
+        """Answers every request for audio with a steady tone."""
+        at = [0]
+
+        def answer(h):
+            n = h.length // h.channels
+            out = []
+            for i in range(n):
+                x = level * math.sin(2 * math.pi * hz * (at[0] + i) / h.rate)
+                out += [x] * h.channels
+            at[0] += n
+            c.send_audio(h, out)
+        c.on_chrono = answer
+
+    def test_receive(self):
+        c = self.start().client()
+        self.assertIn("audio_samplerate:48000", c.log)
+        c.run(0.3)
+        self.assertEqual(c.frames, [])
+        c.ask("audio_samplerate:12000;", "audio_samplerate:12000")
+        c.ask("audio_stream_sample_type:int16;",
+              "audio_stream_sample_type:int16")
+        c.ask("audio_stream_channels:1;", "audio_stream_channels:1")
+        c.send("audio_start:0;")
+        c.run(3.0)
+        first, last = c.frames[0][0], c.frames[-1][0]
+        self.assertEqual([h.count for _, h, _ in c.frames],
+                         list(range(len(c.frames))))
+        self.assertEqual({(h.type, h.rate, h.format, h.channels, h.length,
+                           len(d)) for _, h, d in c.frames},
+                         {(1, 12000, 0, 1, 512, 1024)})
+        rate = 512 * (len(c.frames) - 1) / (last - first)
+        self.assertAlmostEqual(rate, 12000, delta=400)
+        x = [v / 32768 for _, _, d in c.frames[1:9]
+             for v in struct.unpack("<512h", d)]
+        self.assertAlmostEqual(tone_level(x, 1000, 12000), 0.1, delta=0.002)
+        c.send("audio_stop:0;")
+        c.run(0.2)
+        n = len(c.frames)
+        c.run(0.3)
+        self.assertEqual(len(c.frames), n)
+
+    def test_transmit(self):
+        tcid = self.start()
+        c = tcid.client()
+        other = tcid.client()
+        c.ask("audio_samplerate:24000;", "audio_samplerate:24000")
+        c.send("audio_start:0;")
+        self.play(c)
+        c.run(0.3)
+        self.assertTrue(c.frames)
+        c.ask("trx:0,true,tci;", "trx:0,true")
+        other.wait("trx:0,true")
+        c.run(0.1)
+        n = len(c.frames)
+        c.run(2.0)
+        during = [h for _, h, _ in c.frames[n:]]
+        self.assertEqual({h.type for h in during}, {3})
+        self.assertAlmostEqual(sum(h.length // 2 for h in during), 48000,
+                               delta=4000)
+        self.assertEqual(other.frames, [])
+        n = len(c.frames)
+        c.ask("trx:0,false;", "trx:0,false")
+        tcid.wait_log("sound: sent")
+        line = [x for x in tcid.lines if "sound: sent" in x][0]
+        self.assertRegex(line, r"sent (1\.9|2\.\d)\d s of audio, "
+                               r"peak -6\.0 dB, 0 ms missing")
+        # Receiving again, and counting from the start.
+        c.run(0.7)
+        later = [h.count for _, h, _ in c.frames[n:] if h.type == 1]
+        self.assertEqual(later, list(range(len(later))))
+        self.assertTrue(later)
+        self.assertEqual(self.order(), ["key", "unkey"])
+
+    def test_audio_of_others_is_ignored(self):
+        tcid = self.start()
+        c = tcid.client()
+        other = tcid.client()
+        c.ask("trx:0,true,tci;", "trx:0,true")
+        c.run(0.2)
+        h = [h for _, h, _ in c.frames if h.type == 3][0]
+        for _ in range(10):
+            other.send_audio(h, [0.9] * 2048)
+        c.run(0.3)
+        c.ask("trx:0,false;", "trx:0,false")
+        tcid.wait_log("sent 0.00 s of audio, peak -99.0 dB")
+
+    def test_leaving_unkeys(self):
+        tcid = self.start()
+        c = tcid.client()
+        self.play(c)
+        c.ask("trx:0,true,tci;", "trx:0,true")
+        c.run(0.3)
+        c.drop()
+        wait_for("the unkey", lambda: not self.radio.on_air(), 2)
+        tcid.wait_log("sound: sent")
+
+    def test_tune(self):
+        tcid = self.start()
+        c = tcid.client()
+        other = tcid.client()
+        c.ask("drive:0,40;", "drive:0,40")
+        c.ask("tune_drive:0;", "tune_drive:0,40")
+        c.ask("tune_drive:0,10;", "tune_drive:0,10")
+        other.run(0.3)
+        self.radio.sent.clear()
+        start = len(other.log)
+        c.ask("tune:0,true;", "tune:0,true")
+        other.wait("tune:0,true")
+        self.assertTrue(self.radio.on_air())
+        c.run(1.0)
+        c.ask("tune_drive:0,15;", "tune_drive:0,15")
+        c.run(0.7)
+        c.ask("tune:0,false;", "tune:0,false")
+        other.wait("tune:0,false", start=start)
+        self.assertFalse(self.radio.on_air())
+        self.assertEqual(self.order(), [0.1, "key", 0.15, "unkey", 0.4])
+        # The tune power is never mistaken for the operator's setting.
+        other.run(1.0)
+        self.assertNotIn("drive", [x.split(":")[0]
+                                   for x in other.log[start:]])
+        tcid.wait_log("s of tone, peak -6.0 dB")
+
+    def test_power_changed_while_tuning(self):
+        c = self.start().client()
+        c.ask("drive:0,40;tune_drive:0,10;", "drive:0,40")
+        c.ask("tune:0,true;", "tune:0,true")
+        c.ask("drive:0,60;", "drive:0,60")
+        self.assertAlmostEqual(self.powers()[-1], 0.1, places=3)
+        c.ask("tune:0,false;", "tune:0,false")
+        c.run(0.5)
+        self.assertAlmostEqual(self.powers()[-1], 0.6, places=3)
+
+    def comes_back(self, end):
+        tcid = self.start()
+        c = tcid.client()
+        c.ask("drive:0,40;tune_drive:0,10;", "drive:0,40")
+        c.ask("tune:0,true;", "tune:0,true")
+        self.assertAlmostEqual(self.powers()[-1], 0.1, places=3)
+        end(tcid, c)
+        wait_for("the power", lambda: abs(self.powers()[-1] - 0.4) < 0.001, 3)
+        self.assertFalse(self.radio.on_air())
+
+    def test_power_comes_back_when_the_client_leaves(self):
+        self.comes_back(lambda tcid, c: c.drop())
+
+    def test_power_comes_back_after_trx(self):
+        self.comes_back(lambda tcid, c: c.ask("trx:0,false;", "tune:0,false"))
+
+    def test_power_comes_back_when_tcid_stops(self):
+        self.comes_back(lambda tcid, c: tcid.stop())
+
+    def test_power_comes_back_when_the_operator_unkeys(self):
+        self.comes_back(lambda tcid, c: self.radio.ask("T 0"))
+
+    def test_no_tuning_without_the_tune_power(self):
+        c = self.start().client()
+        c.ask("drive:0,40;tune_drive:0,10;", "drive:0,40")
+        self.radio.sent.clear()
+        self.radio.refuse = POWER
+        c.ask("tune:0,true;", "tune:0,false")
+        c.run(0.5)
+        # Nor anything else, until the radio has its own power back.
+        c.ask("trx:0,true;", "trx:0,false")
+        self.assertNotIn("key", self.order())
+        self.radio.refuse = None
+        self.radio.sent.clear()
+        wait_for("the power", lambda: 0.4 in self.order())
+        c.run(0.3)
+        c.ask("trx:0,true;", "trx:0,true")
+        c.ask("trx:0,false;", "trx:0,false")
+
+    def test_not_in_cw(self):
+        c = self.start().client()
+        c.ask("modulation:0,cw;", "modulation:0,cw")
+        c.ask("tune:0,true;", "tune:0,false")
+        self.assertEqual(self.order(), [])
+
+    def test_missing_device(self):
+        tcid = self.start(audio="no such device")
+        tcid.wait_log("found no device to transmit to")
+        tcid.wait_log("found no device to receive from")
+        c = tcid.client()
+        c.send("audio_start:0;")
+        c.ask("trx:0,true,tci;", "trx:0,false")
+        c.ask("tune:0,true;", "tune:0,false")
+        c.run(0.3)
+        self.assertEqual(self.order(), [])
+        self.assertEqual(c.frames, [])
 
 
 class CivRadio:
