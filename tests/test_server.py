@@ -629,6 +629,7 @@ class CivRadio:
         self.funcs = {0x22: 0, 0x40: 0}
         self.width = 0x31
         self.width_can_be_set = False
+        self.delay = 0          # seconds before each answer
         self.asked = []
         self.listener = socket.create_server(("127.0.0.1", 0))
         self.port = self.listener.getsockname()[1]
@@ -656,6 +657,7 @@ class CivRadio:
                 while b"\xfd" in buf:
                     frame, buf = buf.split(b"\xfd", 1)
                     body = frame.lstrip(b"\xfe")[2:]
+                    time.sleep(self.delay)
                     with self.lock:
                         self.asked.append(body.hex(" "))
                         answer = self._answer(body)
@@ -738,6 +740,41 @@ class WithPlainRadio(unittest.TestCase):
         c.wait("trx:0,true", timeout=1.5)
         self.radio.ptt = 0
         c.wait("trx:0,false", timeout=1.5, start=c.log.index("trx:0,true"))
+
+    def test_moving_dial_is_followed_closely(self):
+        """On a slow link the frequency gets half of the questions while the
+        operator turns the dial, and no more than its share otherwise."""
+        c = self.tcid.client()
+        c.run(1.5)
+        self.radio.delay = 0.04
+
+        def watch(moving):
+            with self.radio.lock:
+                self.radio.asked.clear()
+            start = len(c.log)
+            for _ in range(50):
+                if moving:
+                    self.radio.hz[0] += 10
+                c.run(0.04)
+            with self.radio.lock:
+                asked = list(self.radio.asked)
+            steps = len([x for x in c.log[start:]
+                         if x.startswith("vfo:0,0,")])
+            return asked.count("25 00") / len(asked), steps, asked
+
+        still, _, _ = watch(False)
+        share, steps, asked = watch(True)
+        print("still %.2f moving %.2f steps %d" % (still, share, steps),
+              file=sys.stderr)
+        self.assertLess(still, 0.3)
+        self.assertGreater(share, 0.4)
+        self.assertGreater(steps, 14)
+        # Nothing important is forgotten meanwhile.
+        self.assertGreater(asked.count("1c 00"), 2)
+        self.assertGreater(asked.count("26 00"), 2)
+        c.wait("vfo:0,0,%d" % self.radio.hz[0], timeout=1)
+        c.run(2)
+        self.assertLess(watch(False)[0], 0.3)
 
     def start_in_cw(self):
         self.radio.mode[0] = 3

@@ -40,6 +40,7 @@
 #define STOP_UNKEY_MS      3000
 #define SLOW_PER_CYCLE     2
 #define REQS_PER_POLL      5
+#define DIAL_MS            1500 /* how long a dial counts as moving */
 #define REFUSALS           3    /* before a setting is taken as missing */
 
 enum step
@@ -98,6 +99,8 @@ struct radio
     rmode_t filter_fixed;       /* modes in which it was not */
     bool first_pass;            /* reading everything once, without pauses */
     int reqs_since_poll;
+    int64_t dial_until;         /* the operator is turning the dial */
+    bool dial_turn;             /* the frequency is next */
     int64_t last_rit;
     int64_t last_xit;
 };
@@ -1419,10 +1422,41 @@ static bool slow_step_useful(const struct radio *r, int s)
     }
 }
 
+static void poll_dial(struct radio *r)
+{
+    struct pval before = rstate_get(&r->state, P_FREQ);
+
+    if (!vfo_is_reliable(r))
+    {
+        return;
+    }
+
+    get_freq(r, P_FREQ);
+
+    if (before.known && rstate_get(&r->state, P_FREQ).a != before.a)
+    {
+        r->dial_until = now_ms() + DIAL_MS;
+    }
+}
+
 static void poll_step(struct radio *r)
 {
     bool all_done = false;
     int tries;
+
+    /* Every other question while the dial moves, so that the display follows
+     * it on a slow link too. */
+    if (now_ms() < r->dial_until)
+    {
+        r->dial_turn = !r->dial_turn;
+
+        if (r->dial_turn)
+        {
+            poll_dial(r);
+            r->reqs_since_poll = 0;
+            return;
+        }
+    }
 
     switch (r->step)
     {
@@ -1431,9 +1465,9 @@ static void poll_step(struct radio *r)
         break;
 
     case S_FREQ:
-        if (vfo_is_reliable(r))
+        if (now_ms() >= r->dial_until)
         {
-            get_freq(r, P_FREQ);
+            poll_dial(r);
         }
 
         break;
@@ -1484,7 +1518,7 @@ static void poll_step(struct radio *r)
         int64_t now = now_ms();
 
         r->step = 0;
-        r->cycle_at += r->cfg.poll_ms;
+        r->cycle_at += now < r->dial_until ? 0 : r->cfg.poll_ms;
 
         if (r->cycle_at < now)
         {
