@@ -1,0 +1,32 @@
+# tcid settings. Use with: tcid -f tcid.conf
+# Options on the command line come before what is written here.
+
+[tcid]
+# Who can connect: "local" (programs on this computer), "all" (every network
+# this computer is on), or one address, such as this computer's tailnet
+# address. tcid has no login: whoever can connect can transmit.
+listen = local
+port = 50002
+
+# Unkey if the program that is transmitting doesn't answer for this many
+# seconds.
+link_timeout = 3
+
+# Web pages from other sites can't connect. To allow one, give its host name
+# here (several are separated by commas).
+#allow_origin = shack.example
+
+[radio]
+# The Hamlib model number: "tcid -l" lists them. 1 is Hamlib's dummy radio.
+model = 1
+#device = /dev/cu.SLAB_USBtoUART
+#speed = 19200
+
+# How often to ask the radio for its frequency, mode and meters, in
+# milliseconds.
+#poll = 200
+
+# Any other Hamlib setting, one per line.
+#hamlib = civaddr=0x94
+#hamlib = ptt_type=RTS
+#hamlib = ptt_pathname=/dev/cu.usbserial

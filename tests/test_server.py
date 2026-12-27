@@ -95,8 +95,8 @@ class Radio:
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         wait_for("rigctld", self._up)
         self.sent = []          # (time, command) from tcid to the radio
-        self.refuse_unkey = False
-        self.deaf = False       # commands arrive, answers get lost
+        self.unkey_answer = None    # say this to an unkey, and ignore it
+        self.delay = 0          # seconds the radio takes for a command
         self.cut = False
         self.links = []
         self.listener = socket.create_server(("127.0.0.1", self.port))
@@ -129,8 +129,9 @@ class Radio:
         try:
             for line in near.makefile("r"):
                 self.sent.append((time.monotonic(), line.strip()))
-                if self.refuse_unkey and is_unkey(line):
-                    near.sendall(b"RPRT -9\n")
+                time.sleep(self.delay)
+                if self.unkey_answer and is_unkey(line):
+                    near.sendall(self.unkey_answer)
                     continue
                 far.sendall(line.encode())
         except (OSError, ValueError):
@@ -143,8 +144,7 @@ class Radio:
                 data = far.recv(65536)
                 if not data:
                     break
-                if not self.deaf:
-                    near.sendall(data)
+                near.sendall(data)
         except OSError:
             pass
         self._hang_up(near, far)
@@ -426,6 +426,14 @@ class CommandLine(unittest.TestCase):
                 self.skipTest("no network")
         with self.assertRaises(OSError):
             socket.create_connection((address, tcid.port), 1)
+
+    @unittest.skipUnless(os.environ.get("TCID_TEST_NETWORK"),
+                         "set TCID_TEST_NETWORK=1 to run it: a firewall may "
+                         "ask whether to allow tcid")
+    def test_listens_where_told(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 9))         # sends nothing
+            address = s.getsockname()[0]
         everywhere = Tcid("-m", "1", "-T", "all")
         self.addCleanup(everywhere.stop)
         everywhere.client(host=address)
@@ -510,12 +518,11 @@ class WithRadio(unittest.TestCase):
                 self.assertEqual(tcid.stop(sig), 0)
                 self.assertFalse(self.radio.on_air())
 
-    def test_stubborn_radio(self):
-        """An unkey is repeated until the radio accepts it."""
+    def check_repeated_unkey(self, answer):
         tcid = self.start()
         c = tcid.client()
         c.ask("trx:0,true;", "trx:0,true")
-        self.radio.refuse_unkey = True
+        self.radio.unkey_answer = answer
         start = len(c.log)
         c.send("trx:0,false;")
         c.run(1.0)
@@ -523,8 +530,26 @@ class WithRadio(unittest.TestCase):
         self.assertGreater(
             len([x for _, x in self.radio.sent if is_unkey(x)]), 3)
         self.assertTrue(tcid.has("did not confirm the unkey"))
-        self.radio.refuse_unkey = False
+        self.radio.unkey_answer = None
         c.wait("trx:0,false", start=start)
+        self.assertFalse(self.radio.on_air())
+
+    def test_radio_refuses_to_unkey(self):
+        self.check_repeated_unkey(b"RPRT -9\n")
+
+    def test_radio_only_says_it_unkeyed(self):
+        self.check_repeated_unkey(b"RPRT 0\n")
+
+    def test_unkey_overtakes_a_waiting_key(self):
+        """The radio is slow, and the key is still queued when its unkey
+        comes: it must not be carried out afterwards."""
+        c = self.start().client()
+        self.radio.delay = 0.2
+        c.run(0.5)
+        c.send("trx:0,true;trx:0,false;")
+        c.run(2.0)
+        ptt = [x for _, x in self.radio.sent if is_key(x) or is_unkey(x)]
+        self.assertTrue(ptt and is_unkey(ptt[-1]), ptt)
         self.assertFalse(self.radio.on_air())
 
     def test_radio_unplugged_while_transmitting(self):
