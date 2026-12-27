@@ -5,7 +5,6 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include <stdlib.h>
-#include <unistd.h>
 
 #include "check.h"
 #include "config.h"
@@ -197,18 +196,26 @@ static void test_cw(void)
     CHECK(cw_duration_ms("", 20) == 0);
 }
 
-static bool read_text(struct config *cfg, const char *text, char *err,
+static bool read_text(struct config *c, const char *text, char *err,
                       size_t errlen)
 {
-    char path[] = "/tmp/tcid-test-XXXXXX";
-    int fd = mkstemp(path);
+    static const char name[] = "tcid-test-text.conf";   /* where it runs */
+    FILE *f = fopen(name, "w");
     bool ok;
 
-    CHECK(write(fd, text, strlen(text)) == (ssize_t) strlen(text));
-    close(fd);
-    config_defaults(cfg);
-    ok = config_read(cfg, path, err, errlen);
-    unlink(path);
+    CHECK(f != NULL);
+
+    if (!f)
+    {
+        return false;
+    }
+
+    CHECK(fputs(text, f) >= 0);
+    CHECK(fclose(f) == 0);
+    config_defaults(c);
+    err[0] = '\0';
+    ok = config_read(c, name, err, errlen);
+    remove(name);
     return ok;
 }
 

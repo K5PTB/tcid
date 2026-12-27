@@ -29,6 +29,12 @@ from tciclient import Closed, Refused, TciClient  # noqa: E402
 TCID = None
 RIGCTLD = None
 
+# Windows has no signals to speak of. SIGTERM there ends a program on the spot,
+# which is not what a user does; this is its Ctrl-C for one program.
+WINDOWS = os.name == "nt"
+OWN_GROUP = subprocess.CREATE_NEW_PROCESS_GROUP if WINDOWS else 0
+STOP = signal.CTRL_BREAK_EVENT if WINDOWS else signal.SIGTERM
+
 
 def free_port():
     with socket.socket() as s:
@@ -53,7 +59,8 @@ class Tcid:
         self.lines = []
         self.proc = subprocess.Popen(
             [TCID, "-t", str(self.port)] + list(args),
-            stderr=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True)
+            stderr=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True,
+            creationflags=OWN_GROUP)
         self.reader = threading.Thread(target=self._read, daemon=True)
         self.reader.start()
         if wait:
@@ -80,7 +87,7 @@ class Tcid:
     def client(self, **kwargs):
         return TciClient(self.port, **kwargs)
 
-    def stop(self, sig=signal.SIGTERM):
+    def stop(self, sig=STOP):
         if self.proc.poll() is None:
             self.proc.send_signal(sig)
         code = self.proc.wait(10)
@@ -429,10 +436,11 @@ class CommandLine(unittest.TestCase):
         self.assertIn("can't listen on port %d" % first.port, done.stderr)
 
     def test_settings_file(self):
-        with tempfile.NamedTemporaryFile("w", suffix=".conf") as f:
-            f.write("[tcid]\nport = 1\n[radio]\nmodel = 6\npoll = 50\n")
-            f.flush()
-            tcid = Tcid("-f", f.name)   # -t overrides the port
+        with tempfile.TemporaryDirectory() as folder:
+            name = os.path.join(folder, "tcid.conf")
+            with open(name, "w") as f:
+                f.write("[tcid]\nport = 1\n[radio]\nmodel = 6\npoll = 50\n")
+            tcid = Tcid("-f", name)     # -t overrides the port
             self.addCleanup(tcid.stop)
             c = tcid.client()
             self.assertIn("device:Dummy No VFO", c.log)
@@ -441,10 +449,11 @@ class CommandLine(unittest.TestCase):
             c.ask("trx:0,false;", "trx:0,false")
 
     def test_two_radios_are_refused(self):
-        with tempfile.NamedTemporaryFile("w", suffix=".conf") as f:
-            f.write("[radio]\nmodel = 1\n[radio]\nmodel = 6\n")
-            f.flush()
-            done = self.run_tcid("-f", f.name)
+        with tempfile.TemporaryDirectory() as folder:
+            name = os.path.join(folder, "tcid.conf")
+            with open(name, "w") as f:
+                f.write("[radio]\nmodel = 1\n[radio]\nmodel = 6\n")
+            done = self.run_tcid("-f", name)
         self.assertEqual(done.returncode, 2)
         self.assertIn("supports one radio", done.stderr)
 
@@ -544,7 +553,7 @@ class WithRadio(unittest.TestCase):
         self.assertLess(took, 4.5)
 
     def test_stopping_unkeys(self):
-        for sig in (signal.SIGTERM, signal.SIGINT):
+        for sig in (STOP,) if WINDOWS else (signal.SIGTERM, signal.SIGINT):
             with self.subTest(signal=sig):
                 tcid = self.start()
                 c = tcid.client()
@@ -1392,6 +1401,7 @@ class FlexRadio:
                 sock.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
+            sock.close()
         self.links = []
 
     def close(self):
@@ -1452,7 +1462,9 @@ class FlexAudio(unittest.TestCase):
         self.tcid = Tcid("-m", "23005", "-r", "localhost", "--audio", "radio")
         self.addCleanup(self.tcid.stop)
         self.tcid.wait_log(wait)
+        self.tcid.wait_log("SmartSDR Slice A: connected")   # Hamlib's part
         c = self.tcid.client()
+        c.ask("tx_enable:0;", "tx_enable:0,true")
         c.ask("audio_samplerate:24000;", "audio_samplerate:24000")
         c.ask("audio_stream_channels:1;", "audio_stream_channels:1")
         return c
@@ -1527,8 +1539,10 @@ class FlexAudio(unittest.TestCase):
                 self.radio.refuse = refuse
                 c.ask("trx:0,true,tci;", "trx:0,false", timeout=4)
                 c.run(0.3)
+                wait_for("the radio's own setting",
+                         lambda: self.radio.tx_dax == 0, 4)
+                c.run(0.3)
                 self.assertEqual(self.radio.commands("xmit 1"), [])
-                self.assertEqual(self.radio.tx_dax, 0)
                 self.tcid.stop()
                 self.radio.close()
 
@@ -1549,7 +1563,9 @@ class FlexAudio(unittest.TestCase):
         self.tcid = Tcid("-m", "23005", "-r", "localhost", "--audio", "radio")
         self.addCleanup(self.tcid.stop)
         self.tcid.wait_log("receiving slice A")
+        self.tcid.wait_log("SmartSDR Slice A: connected")
         c = self.tcid.client()
+        c.ask("tx_enable:0;", "tx_enable:0,true")
         c.ask("trx:0,true,tci;", "trx:0,true")
         c.ask("trx:0,false;", "trx:0,false")
         self.tcid.stop()
@@ -1608,6 +1624,7 @@ class SmartCat:
         self.power = 40
         self.width = 1
         self.xmit = 0
+        self.deaf = 0           # ignore this many unkeys
         self.sent = []
         self.lock = threading.Lock()
         self.listener = socket.create_server(("127.0.0.1", 0))
@@ -1671,6 +1688,9 @@ class SmartCat:
             self.xmit = 1
             return None
         if name == "RX":
+            if self.deaf:
+                self.deaf -= 1
+                return None
             self.xmit = 0
             return None
         if name == "ZZTX":
@@ -1711,7 +1731,8 @@ class WithSmartCat(unittest.TestCase):
             word = str(wanted).lower()
             began = time.monotonic()
             c.ask("trx:0,%s;" % word, "trx:0," + word)
-            self.assertLess(time.monotonic() - began, 0.6)
+            # Not a measurement: the computer may be busy.
+            self.assertLess(time.monotonic() - began, 1.2)
             self.assertEqual(self.radio.xmit, wanted)
         c.run(2)
         asked = self.radio.count("^FB$")
@@ -1720,6 +1741,32 @@ class WithSmartCat(unittest.TestCase):
         self.assertEqual((asked, self.radio.count("^FB$")), (1, 1))
         self.assertGreater(self.radio.count("^FA$") - dial, 6)
         self.assertEqual(c.last("channels_count"), "channels_count:1")
+
+    def test_unkey_is_confirmed_by_the_radio(self):
+        """Hamlib remembers for half a second what the radio said last, which
+        was that it isn't transmitting."""
+        c = self.start()
+        c.run(1)
+        for _ in range(4):
+            c.ask("trx:0,true,tci;", "trx:0,true")
+            self.radio.deaf = 3
+            start = len(c.log)
+            c.send("trx:0,false;")
+            while "trx:0,false" not in c.log[start:]:
+                c.run(0.02)
+            self.assertEqual((self.radio.xmit, self.radio.deaf), (0, 0))
+            c.run(0.3)
+
+    def test_one_unkey_is_enough(self):
+        """With Hamlib's memory of "transmitting", about one in five is sent
+        again."""
+        c = self.start()
+        for i in range(16):
+            c.run(0.13 + 0.03 * i)
+            c.ask("trx:0,true,tci;", "trx:0,true")
+            c.run(0.4)
+            c.ask("trx:0,false;", "trx:0,false")
+        self.assertEqual(self.radio.count("^RX$"), 16)
 
     def test_connecting_changes_nothing(self):
         c = self.start()
@@ -1824,7 +1871,8 @@ def main():
     names = list(all_tests(unittest.defaultTestLoader.loadTestsFromModule(
         sys.modules["__main__"])))
     failed = 0
-    with ThreadPoolExecutor(8) as pool:
+    jobs = int(os.environ.get("TCID_TEST_JOBS", 8))     # fewer if it is slow
+    with ThreadPoolExecutor(jobs) as pool:
         for name, code, output in pool.map(run_apart, names):
             skipped = "skipped" in output
             print("%-6s %s" % ("FAILED" if code else

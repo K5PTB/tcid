@@ -32,6 +32,18 @@ Then:
     cmake -S . -B build
     cmake --build build
 
+On Windows 10 or 11, with [MSYS2](https://www.msys2.org) (its MINGW64 shell):
+
+    pacman -S mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake \
+        mingw-w64-x86_64-ninja mingw-w64-x86_64-pkgconf \
+        mingw-w64-x86_64-libwebsockets
+
+Hamlib isn't in MSYS2. Unpack `hamlib-w64-4.7.2.zip` from its releases, and write
+a `hamlib.pc` that points to it (`Libs: -L.../lib/gcc -lhamlib`,
+`Cflags: -I.../include`) into a folder named in `PKG_CONFIG_PATH`. To run outside
+that shell, `tcid.exe` needs the DLLs of Hamlib, libwebsockets, libuv, OpenSSL and
+GCC beside it.
+
 ## Run
 
     build/tcid -l                                   # list the radio models
@@ -102,6 +114,8 @@ tcid has to run on the same computer, for the DAX devices.
   program sends DAX audio in every mode, `--tx-modes any` lifts that.
 - In SmartSDR, turn on DAX for transmit yourself. tcid can't see that button.
 - There is no S-meter: Hamlib's driver doesn't have it.
+- On Windows the DAX devices of SmartSDR 4 are called `DAX RX 1 (FlexRadio DAX)` and
+  `DAX TX (FlexRadio DAX)`.
 - This has been tried only with a simulated CAT port and, reading only, with
   AetherSDR's.
 

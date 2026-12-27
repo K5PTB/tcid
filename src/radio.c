@@ -4,9 +4,9 @@
  * Part of tcid, a TCI server for radios supported by Hamlib.
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
+#include "net.h"
 #include "radio.h"
 
-#include <errno.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -14,12 +14,6 @@
 #include <string.h>
 #include <strings.h>
 #include <time.h>
-
-#ifndef _WIN32
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <sys/socket.h>
-#endif
 
 /* Hamlib 4.6 has this in rig.h. */
 #if __has_include(<hamlib/rig_state.h>)
@@ -44,6 +38,7 @@
 #define DIAL_MS            1500 /* how long a dial counts as moving */
 #define POWER_NEAR         0.03f    /* radios round their power setting */
 #define MODEL_SMARTSDR_CAT 2036 /* RIG_MODEL_F6K */
+#define IF_CACHE_MS        550     /* Hamlib's, and a little */
 #define REFUSALS           3    /* before a setting is taken as missing */
 
 enum step
@@ -90,6 +85,7 @@ struct radio
     int64_t keyed_at;
     int64_t unkey_retry_at;
     int64_t unkey_logged_at;
+    int64_t unkey_from;         /* the first try, 0 = none going on */
     int64_t reopen_at;
     int reopen_ms;
     int link_errors;
@@ -407,54 +403,18 @@ bool radio_submit(struct radio *r, const struct radio_req *req)
  * to a networked radio is gone, so tcid looks at the connection itself. */
 static bool connection_lost(struct radio *r)
 {
-#ifndef _WIN32
-    char c;
-    ssize_t n;
-
-    if (r->rig->state.rigport.type.rig != RIG_PORT_NETWORK)
-    {
-        return false;
-    }
-
-    n = recv(r->rig->state.rigport.fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
-    return n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK
-                      && errno != EINTR);
-#else
-    (void) r;
-    return false;
-#endif
+    return r->rig->state.rigport.type.rig == RIG_PORT_NETWORK
+           && net_is_closed(r->rig->state.rigport.fd);
 }
 
 /* Makes the system notice within about 15 seconds that the other end of a
  * connection has vanished without a word. */
 static void watch_connection(struct radio *r)
 {
-#ifndef _WIN32
-    int fd = r->rig->state.rigport.fd;
-    int on = 1;
-    int idle = 5;
-    int interval = 3;
-    int count = 3;
-
-    if (r->rig->state.rigport.type.rig != RIG_PORT_NETWORK)
+    if (r->rig->state.rigport.type.rig == RIG_PORT_NETWORK)
     {
-        return;
+        net_tune(r->rig->state.rigport.fd);
     }
-
-    /* Hamlib may send a command byte by byte. Don't let the system hold the
-     * later ones back until the first is acknowledged. */
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (const void *) &on, sizeof(on));
-    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on));
-#ifdef __APPLE__
-    setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &idle, sizeof(idle));
-#else
-    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
-#endif
-    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(interval));
-    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &count, sizeof(count));
-#else
-    (void) r;
-#endif
 }
 
 /* The driver has the call, but this radio, or the way it is connected,
@@ -758,6 +718,30 @@ static void forget_tx_meters(struct radio *r)
     rstate_forget(&r->state, P_SWR);
 }
 
+/* Hamlib's Kenwood drivers answer from memory for half a second, and forget to
+ * drop that when the radio is keyed or unkeyed. */
+static int smartcat_get_ptt(struct radio *r, ptt_t *ptt)
+{
+    unsigned char answer[64] = "";
+    unsigned char end = ';';
+    int rc = rig_send_raw(r->rig, (const unsigned char *) "ZZTX;", 5, answer,
+                          sizeof(answer) - 1, &end);
+
+    if (rc < 0)
+    {
+        return rc;
+    }
+
+    if (strncmp((const char *) answer, "ZZTX", 4) != 0
+            || (answer[4] != '0' && answer[4] != '1'))
+    {
+        return -RIG_EPROTO;
+    }
+
+    *ptt = answer[4] == '1' ? RIG_PTT_ON : RIG_PTT_OFF;
+    return RIG_OK;
+}
+
 /* False if there was no answer. */
 static bool read_ptt(struct radio *r, ptt_t *ptt)
 {
@@ -773,7 +757,8 @@ static bool read_ptt(struct radio *r, ptt_t *ptt)
         return known;
     }
 
-    rc = rig_get_ptt(r->rig, RIG_VFO_CURR, ptt);
+    rc = r->cfg.model == MODEL_SMARTSDR_CAT ? smartcat_get_ptt(r, ptt)
+         : rig_get_ptt(r->rig, RIG_VFO_CURR, ptt);
 
     if (rc == RIG_OK)
     {
@@ -1111,6 +1096,11 @@ static bool try_unkey(struct radio *r)
 {
     ptt_t ptt = RIG_PTT_OFF;
 
+    if (!r->unkey_from)
+    {
+        r->unkey_from = now_ms();
+    }
+
     if (r->cw_sending)
     {
         stop_cw(r);
@@ -1124,6 +1114,14 @@ static bool try_unkey(struct radio *r)
     if (r->info.can_get[P_TRX])
     {
         bool answered = read_ptt(r, &ptt);
+
+        /* For the other Kenwoods, "off" is news only after a while. */
+        if (RIG_BACKEND_NUM(r->cfg.model) == RIG_KENWOOD
+                && r->cfg.model != MODEL_SMARTSDR_CAT && !r->hooks.on_air
+                && now_ms() - r->unkey_from < IF_CACHE_MS)
+        {
+            answered = false;
+        }
 
         /* Reading it may just have turned out to be impossible. */
         if (r->info.can_get[P_TRX] && (!answered || ptt != RIG_PTT_OFF))
@@ -1139,6 +1137,7 @@ static bool try_unkey(struct radio *r)
     }
 
     r->keyed = false;
+    r->unkey_from = 0;
     rstate_set(&r->state, P_TRX, 0, 0);
     forget_tx_meters(r);
     tx_over(r);

@@ -21,6 +21,7 @@
 
 #include "miniaudio.h"
 
+#include "net.h"
 #include "pipe.h"
 #include "resample.h"
 #include "util.h"
@@ -526,7 +527,6 @@ static void run_dummies(struct sound *s, int ms)
 static void *sound_thread(void *arg)
 {
     struct sound *s = arg;
-    struct timespec pause = { 0, PERIOD_MS * 1000000 };
     int64_t before = now_ms();
 
     pthread_mutex_lock(&s->lock);
@@ -541,7 +541,7 @@ static void *sound_thread(void *arg)
         now = now_ms();
         run_dummies(s, (int)(now - before));
         before = now;
-        nanosleep(&pause, NULL);
+        sleep_ms(PERIOD_MS);
         pthread_mutex_lock(&s->lock);
     }
 

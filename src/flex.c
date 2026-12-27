@@ -10,24 +10,16 @@
  */
 #include "flex.h"
 
-#include <arpa/inet.h>
-#include <errno.h>
-#include <fcntl.h>
 #include <math.h>
-#include <netdb.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <poll.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <sys/socket.h>
 #include <time.h>
-#include <unistd.h>
 
+#include "net.h"
 #include "util.h"
 
 #define TCP_PORT        "4992"
@@ -189,7 +181,7 @@ static void disconnect(struct flex *f, const char *why)
     if (f->tcp >= 0)
     {
         log_msg(LOG_ERROR, "flex: %s; will keep trying", why);
-        close(f->tcp);
+        net_close(f->tcp);
         f->tcp = -1;
     }
 
@@ -483,13 +475,12 @@ static void on_line(struct flex *f, const char *line)
 
 static void read_text(struct flex *f)
 {
-    ssize_t n = recv(f->tcp, f->in_buf + f->in_len,
-                     sizeof(f->in_buf) - f->in_len - 1, MSG_DONTWAIT);
+    int n = (int) recv(f->tcp, f->in_buf + f->in_len,
+                       sizeof(f->in_buf) - f->in_len - 1, 0);
     char *line = f->in_buf;
     char *end;
 
-    if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK
-                   && errno != EINTR))
+    if (n == 0 || (n < 0 && !net_must_wait()))
     {
         disconnect(f, "the radio closed the connection");
         return;
@@ -634,13 +625,13 @@ static void read_audio(struct flex *f)
     unsigned char packet[9000];
     struct sockaddr_in from;
     socklen_t from_len = sizeof(from);
-    ssize_t n;
+    int n;
     int i;
 
     for (i = 0; i < 64; i++, from_len = sizeof(from))
     {
-        n = recvfrom(f->udp, packet, sizeof(packet), MSG_DONTWAIT,
-                     (struct sockaddr *) &from, &from_len);
+        n = (int) recvfrom(f->udp, (void *) packet, sizeof(packet), 0,
+                           (struct sockaddr *) &from, &from_len);
 
         if (n < 0)
         {
@@ -682,7 +673,7 @@ static void send_packet(struct flex *f)
         packet[VITA_HEADER + 2 * i + 1] = (unsigned char) v;
     }
 
-    sendto(f->udp, packet, sizeof(packet), 0,
+    sendto(f->udp, (const void *) packet, sizeof(packet), 0,
            (const struct sockaddr *) &f->radio, sizeof(f->radio));
 }
 
@@ -728,9 +719,7 @@ static bool try_connect(struct flex *f)
     struct addrinfo *found = NULL;
     struct sockaddr_in here;
     socklen_t len = sizeof(here);
-    struct pollfd pfd;
     int problem = 0;
-    int on = 1;
     int fd;
 
     hints.ai_family = AF_INET;
@@ -743,51 +732,45 @@ static bool try_connect(struct flex *f)
 
     memcpy(&f->radio, found->ai_addr, sizeof(f->radio));
     freeaddrinfo(found);
-    fd = socket(AF_INET, SOCK_STREAM, 0);
+    fd = net_socket(SOCK_STREAM);
 
     if (fd < 0)
     {
         return false;
     }
 
-    fcntl(fd, F_SETFL, O_NONBLOCK);
-#ifdef SO_NOSIGPIPE
-    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
-#endif
-
     if (connect(fd, (struct sockaddr *) &f->radio, sizeof(f->radio)) != 0
-            && errno != EINPROGRESS)
+            && !net_must_wait())
     {
-        close(fd);
+        net_close(fd);
         return false;
     }
 
-    pfd.fd = fd;
-    pfd.events = POLLOUT;
     len = sizeof(problem);
 
-    if (poll(&pfd, 1, CONNECT_MS) <= 0
-            || getsockopt(fd, SOL_SOCKET, SO_ERROR, &problem, &len) != 0
+    if (net_wait(&fd, 1, true, CONNECT_MS) <= 0
+            || getsockopt(fd, SOL_SOCKET, SO_ERROR, (void *) &problem,
+                          &len) != 0
             || problem)
     {
-        close(fd);
+        net_close(fd);
         return false;
     }
 
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
+    net_tune(fd);
 
     /* Audio comes to the same address, on a port the system picks. */
     if (f->udp >= 0)
     {
-        close(f->udp);
+        net_close(f->udp);
     }
 
-    f->udp = socket(AF_INET, SOCK_DGRAM, 0);
+    f->udp = net_socket(SOCK_DGRAM);
     len = sizeof(here);
 
     if (f->udp < 0 || getsockname(fd, (struct sockaddr *) &here, &len) != 0)
     {
-        close(fd);
+        net_close(fd);
         return false;
     }
 
@@ -797,7 +780,7 @@ static bool try_connect(struct flex *f)
     if (bind(f->udp, (struct sockaddr *) &here, len) != 0
             || getsockname(f->udp, (struct sockaddr *) &here, &len) != 0)
     {
-        close(fd);
+        net_close(fd);
         return false;
     }
 
@@ -979,8 +962,8 @@ static void keep_transmitting(struct flex *f, int64_t now)
 
 static void step(struct flex *f)
 {
-    struct pollfd pfd[2];
     int64_t now = now_ms();
+    int fd[2];
 
     if (f->tcp < 0)
     {
@@ -1002,14 +985,13 @@ static void step(struct flex *f)
             f->retry_at = now_ms() + RETRY_MS;
         }
 
-        poll(NULL, 0, 20);
+        sleep_ms(20);
         return;
     }
 
-    pfd[0].fd = f->tcp;
-    pfd[1].fd = f->udp;
-    pfd[0].events = pfd[1].events = POLLIN;
-    poll(pfd, 2, pipe_active(&f->pipe) ? 2 : 20);
+    fd[0] = f->tcp;
+    fd[1] = f->udp;
+    net_wait(fd, 2, false, pipe_active(&f->pipe) ? 2 : 20);
     read_audio(f);
     read_text(f);
     send_audio(f);
@@ -1067,20 +1049,18 @@ static void say_goodbye(struct flex *f)
 
     while (last && f->tcp >= 0 && f->bye_seq && now_ms() < until)
     {
-        struct pollfd pfd = { f->tcp, POLLIN, 0 };
-
-        poll(&pfd, 1, 20);
+        net_wait(&f->tcp, 1, false, 20);
         read_text(f);
     }
 
     if (f->tcp >= 0)
     {
-        close(f->tcp);
+        net_close(f->tcp);
     }
 
     if (f->udp >= 0)
     {
-        close(f->udp);
+        net_close(f->udp);
     }
 }
 

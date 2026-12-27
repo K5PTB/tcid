@@ -25,6 +25,7 @@
 #include <hamlib/rig.h>
 
 #include "config.h"
+#include "net.h"
 #include "radio.h"
 #include "server.h"
 #include "sound.h"
@@ -145,6 +146,25 @@ static void on_signal(int sig)
     (void) sig;
     server_stop();
 }
+
+#ifdef _WIN32
+#define FAREWELL_MS 4500        /* Windows ends the program after 5 s */
+
+/* Ctrl-C, but also the window being closed, a logoff and a shutdown: Windows
+ * ends the program as soon as this returns, and the radio may be on the
+ * air. */
+static BOOL WINAPI on_console(DWORD what)
+{
+    server_stop();
+
+    if (what != CTRL_C_EVENT && what != CTRL_BREAK_EVENT)
+    {
+        Sleep(FAREWELL_MS);     /* main() ends the program before that */
+    }
+
+    return TRUE;
+}
+#endif
 
 int main(int argc, char *argv[])
 {
@@ -325,7 +345,11 @@ int main(int argc, char *argv[])
         rig_set_debug(RIG_DEBUG_VERBOSE);
     }
 
+#ifdef _WIN32
+    SetConsoleCtrlHandler(on_console, TRUE);
+#else
     signal(SIGINT, on_signal);
+#endif
     signal(SIGTERM, on_signal);
 #ifdef SIGHUP
     signal(SIGHUP, on_signal);
@@ -333,6 +357,12 @@ int main(int argc, char *argv[])
 #ifdef SIGPIPE
     signal(SIGPIPE, SIG_IGN);
 #endif
+
+    if (!net_start())
+    {
+        log_msg(LOG_ERROR, "no network");
+        return 1;
+    }
 
     return server_run(&cfg) ? 0 : 1;
 }

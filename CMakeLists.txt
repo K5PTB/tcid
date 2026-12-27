@@ -21,6 +21,10 @@ if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
   add_compile_options(-Wall -Wextra -Wshadow)
 endif()
 add_compile_definitions(_GNU_SOURCE)
+if(WIN32)
+  # Windows 10, for WSAPoll and the keepalive settings.
+  add_compile_definitions(_WIN32_WINNT=0x0A00 WIN32_LEAN_AND_MEAN)
+endif()
 if(APPLE)
   add_compile_definitions(_DARWIN_C_SOURCE)
 endif()
@@ -48,14 +52,16 @@ endif()
 
 # Everything but the network and main(), so that the tests can use it.
 add_library(tcidcore STATIC
-  src/audio.c src/config.c src/cw.c src/flex.c src/map.c src/origin.c
-  src/pipe.c src/proto.c src/radio.c src/resample.c src/sound.c src/state.c
+  src/audio.c src/config.c src/cw.c src/flex.c src/map.c src/net.c
+  src/origin.c src/pipe.c src/proto.c src/radio.c src/resample.c src/sound.c src/state.c
   src/stream.c src/tci.c src/txlock.c src/util.c)
 target_include_directories(tcidcore PUBLIC src)
 target_link_libraries(tcidcore PUBLIC PkgConfig::HAMLIB Threads::Threads
   miniaudio)
 if(UNIX)
   target_link_libraries(tcidcore PUBLIC m)
+elseif(WIN32)
+  target_link_libraries(tcidcore PUBLIC ws2_32 winmm)
 endif()
 
 add_executable(tcid src/main.c src/server.c)
