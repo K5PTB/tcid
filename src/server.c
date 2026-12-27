@@ -610,6 +610,7 @@ static bool open_flex(int i, struct proto_radio *pr, int slice)
 
     hooks.arg = srv.flex[i];
     hooks.on_air = flex_on_air;
+    hooks.key = flex_key;
 
     if (out)
     {

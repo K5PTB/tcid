@@ -34,12 +34,14 @@
 #define VITA_PORT       4991
 #define FLEX_RATE       24000
 #define SLICES          8
+#define CLIENTS         16
 #define CONNECT_MS      2000
 #define RETRY_MS        2000
 #define STREAM_RETRY_MS 1000
 #define PING_MS         1000
 #define SILENT_MS       3000    /* no answer for this long: gone */
 #define PREPARE_MS      1500
+#define KEY_MS          1000
 #define GOODBYE_MS      500
 
 #define VITA_HEADER     28
@@ -48,6 +50,19 @@
 #define CLASS_INT16     0x0123  /* mono int16 */
 #define TX_FRAMES       128     /* in a packet */
 #define TX_AHEAD        4       /* packets sent before they are due */
+
+struct program
+{
+    uint32_t handle;            /* 0 = none */
+    char id[64];
+};
+
+enum key
+{
+    KEY_NONE,
+    KEY_OFF,
+    KEY_ON
+};
 
 struct flex
 {
@@ -67,6 +82,8 @@ struct flex
     bool ready;                 /* connected, and the slice is there */
     bool air_known;
     bool air;
+    enum key key;               /* asked for, not sent yet */
+    int key_result;             /* 1 = done, 0 = refused, -1 = no answer yet */
 
     /* The rest belongs to the thread. */
     int tcp;
@@ -81,6 +98,14 @@ struct flex
     bool complained;
     bool in_use[SLICES];
     int dax[SLICES];            /* channel, 0 = none, -1 = not told yet */
+    uint32_t owner[SLICES];     /* the program a slice belongs to */
+    int slice_tx[SLICES];       /* it is the one that transmits; -1 = ? */
+    struct program program[CLIENTS];
+    uint32_t bound;             /* to this program, 0 = none */
+    uint32_t binding;
+    unsigned bind_seq;
+    int64_t bind_retry_at;
+    unsigned key_seq;
     int own_channel;            /* set on the slice by tcid, 0 = none */
 
     uint32_t rx_id;
@@ -171,6 +196,9 @@ static void disconnect(struct flex *f, const char *why)
     f->in_len = 0;
     f->rx_id = f->tx_id = 0;
     f->rx_seq = f->tx_seq = f->select_seq = f->dax_seq = 0;
+    f->bind_seq = f->key_seq = 0;
+    f->bound = f->binding = 0;
+    memset(f->program, 0, sizeof(f->program));
     f->rx_channel = f->own_channel = 0;
     f->tx_selected = false;
     f->tx_dax = -1;
@@ -180,10 +208,12 @@ static void disconnect(struct flex *f, const char *why)
     for (i = 0; i < SLICES; i++)
     {
         f->in_use[i] = false;
-        f->dax[i] = -1;
+        f->dax[i] = f->slice_tx[i] = -1;
+        f->owner[i] = 0;
     }
 
     pthread_mutex_lock(&f->lock);
+    f->key_result = f->key_result < 0 ? 0 : f->key_result;
     f->ready = f->tx_ready = f->air_known = false;
     pthread_cond_broadcast(&f->change);
     pthread_mutex_unlock(&f->lock);
@@ -283,6 +313,33 @@ static void on_answer(struct flex *f, const char *line)
             f->tx_retry_at = now_ms() + STREAM_RETRY_MS;
         }
     }
+    else if (seq == f->bind_seq)
+    {
+        f->bind_seq = 0;
+        f->bound = code ? 0 : f->binding;
+
+        /* What was heard before was about the blank set. */
+        f->tx_dax = -1;
+
+        if (f->bound)
+        {
+            command(f, "sub tx all");
+        }
+        else
+        {
+            log_msg(LOG_ERROR, "flex: the radio didn't let tcid join the "
+                    "program that has slice %c (%lX)", 'A' + f->slice, code);
+            f->bind_retry_at = now_ms() + STREAM_RETRY_MS;
+        }
+    }
+    else if (seq == f->key_seq)
+    {
+        f->key_seq = 0;
+        pthread_mutex_lock(&f->lock);
+        f->key_result = !code;
+        pthread_cond_broadcast(&f->change);
+        pthread_mutex_unlock(&f->lock);
+    }
     else if (seq == f->select_seq)
     {
         f->select_seq = 0;
@@ -299,6 +356,41 @@ static void on_answer(struct flex *f, const char *line)
     }
 }
 
+static void on_program(struct flex *f, const char *line)
+{
+    uint32_t handle = (uint32_t) strtoul(line + 7, NULL, 16);
+    struct program *spare = NULL;
+    struct program *p = NULL;
+    int i;
+
+    for (i = 0; i < CLIENTS; i++)
+    {
+        if (f->program[i].handle == handle)
+        {
+            p = &f->program[i];
+        }
+        else if (!f->program[i].handle)
+        {
+            spare = &f->program[i];
+        }
+    }
+
+    if (strstr(line, " disconnected"))
+    {
+        if (p)
+        {
+            p->handle = 0;
+        }
+
+        f->bound = f->bound == handle ? 0 : f->bound;
+    }
+    else if (handle && (p || (p = spare) != NULL))
+    {
+        p->handle = handle;
+        field(line, "client_id", p->id, sizeof(p->id));
+    }
+}
+
 static void on_status(struct flex *f, const char *line)
 {
     char text[64];
@@ -312,9 +404,17 @@ static void on_status(struct flex *f, const char *line)
         /* Any news of a slice means it is there, unless it says otherwise. */
         f->in_use[n] = !number_field(line, "in_use", &v) || v != 0;
 
+        if (field(line, "client_handle", text, sizeof(text)))
+        {
+            f->owner[n] = (uint32_t) strtoul(text, NULL, 16);
+        }
+
+        number_field(line, "tx", &f->slice_tx[n]);
+
         if (!f->in_use[n])
         {
-            f->dax[n] = -1;
+            f->dax[n] = f->slice_tx[n] = -1;
+            f->owner[n] = 0;
         }
         else if (number_field(line, "dax", &v))
         {
@@ -325,6 +425,10 @@ static void on_status(struct flex *f, const char *line)
                 f->own_channel = 0;     /* someone else's choice now */
             }
         }
+    }
+    else if (strncmp(line, "client 0x", 9) == 0)
+    {
+        on_program(f, line);
     }
     else if (strncmp(line, "interlock ", 10) == 0
              && field(line, "state", text, sizeof(text)))
@@ -337,7 +441,8 @@ static void on_status(struct flex *f, const char *line)
         f->air = on;
         pthread_mutex_unlock(&f->lock);
     }
-    else if (strncmp(line, "transmit ", 9) == 0)
+    else if (strncmp(line, "transmit ", 9) == 0
+             && strncmp(line + 9, "band ", 5) != 0)
     {
         number_field(line, "dax", &f->tx_dax);
     }
@@ -700,6 +805,7 @@ static bool try_connect(struct flex *f)
     f->tcp = fd;
     f->heard_at = f->ping_at = now_ms();
     command(f, "client udpport %d", ntohs(here.sin_port));
+    command(f, "sub client all");
     command(f, "sub slice all");
     command(f, "sub tx all");
     log_msg(LOG_INFO, "flex: connected to %s", f->host);
@@ -761,6 +867,72 @@ static void keep_receiving(struct flex *f, int64_t now)
     }
 }
 
+/* Joins the program the slice belongs to, to transmit with its settings. */
+static void keep_bound(struct flex *f, int64_t now)
+{
+    uint32_t owner = f->in_use[f->slice] ? f->owner[f->slice] : 0;
+    int i;
+
+    if (f->bound && f->bound != owner)
+    {
+        f->bound = 0;
+        f->tx_dax = -1;
+
+        if (f->tx_id)
+        {
+            command(f, "stream remove 0x%x", f->tx_id);
+            f->tx_id = 0;
+            f->tx_selected = false;
+        }
+    }
+
+    if (!owner || f->bound || f->bind_seq || now < f->bind_retry_at)
+    {
+        return;
+    }
+
+    for (i = 0; i < CLIENTS; i++)
+    {
+        if (f->program[i].handle == owner && f->program[i].id[0])
+        {
+            f->binding = owner;
+            f->bind_seq = command(f, "client bind client_id=%s",
+                                  f->program[i].id);
+            return;
+        }
+    }
+}
+
+static void keep_key(struct flex *f)
+{
+    enum key key;
+
+    pthread_mutex_lock(&f->lock);
+    key = f->key;
+
+    /* Off always goes out; on only as the program that has the slice. */
+    if (key == KEY_OFF || (key == KEY_ON && f->bound))
+    {
+        f->key = KEY_NONE;
+    }
+    else
+    {
+        key = KEY_NONE;
+    }
+
+    pthread_mutex_unlock(&f->lock);
+
+    if (key == KEY_ON && f->slice_tx[f->slice] != 1)
+    {
+        command(f, "slice set %d tx=1", f->slice);
+    }
+
+    if (key != KEY_NONE)
+    {
+        f->key_seq = command(f, "xmit %d", key == KEY_ON);
+    }
+}
+
 /* Before the radio is keyed with a program's audio it has to take its audio
  * from there. Otherwise its microphone would be on the air. */
 static void keep_transmitting(struct flex *f, int64_t now)
@@ -773,7 +945,7 @@ static void keep_transmitting(struct flex *f, int64_t now)
     air = f->air;
     pthread_mutex_unlock(&f->lock);
 
-    if (want && now >= f->tx_retry_at)
+    if (want && f->bound && now >= f->tx_retry_at)
     {
         if (!f->tx_id && !f->tx_seq)
         {
@@ -800,7 +972,7 @@ static void keep_transmitting(struct flex *f, int64_t now)
 
     pthread_mutex_lock(&f->lock);
     f->ready = f->tcp >= 0 && f->in_use[f->slice];
-    f->tx_ready = f->ready && f->tx_id && f->tx_selected && f->tx_dax == 1;
+    f->tx_ready = f->ready && f->bound && f->tx_id && f->tx_selected && f->tx_dax == 1;
     pthread_cond_broadcast(&f->change);
     pthread_mutex_unlock(&f->lock);
 }
@@ -856,8 +1028,10 @@ static void step(struct flex *f)
 
     if (f->tcp >= 0)
     {
+        keep_bound(f, now);
         keep_receiving(f, now);
         keep_transmitting(f, now);
+        keep_key(f);
     }
 }
 
@@ -951,7 +1125,7 @@ struct flex *flex_create(const char *device, int slice, bool in, bool out,
 
     for (i = 0; i < SLICES; i++)
     {
-        f->dax[i] = -1;
+        f->dax[i] = f->slice_tx[i] = -1;
     }
 
     pipe_init(&f->pipe, notify, arg);
@@ -1004,6 +1178,23 @@ bool flex_can_send(struct flex *f)
     return ok;
 }
 
+/* With the lock held: waits a little for news from the thread. */
+static void wait_for_change(struct flex *f)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_nsec += 50000000;
+
+    if (ts.tv_nsec >= 1000000000)
+    {
+        ts.tv_sec++;
+        ts.tv_nsec -= 1000000000;
+    }
+
+    pthread_cond_timedwait(&f->change, &f->lock, &ts);
+}
+
 bool flex_prepare(void *arg)
 {
     struct flex *f = arg;
@@ -1016,18 +1207,7 @@ bool flex_prepare(void *arg)
 
     while (!f->tx_ready && now_ms() < until)
     {
-        struct timespec ts;
-
-        clock_gettime(CLOCK_REALTIME, &ts);
-        ts.tv_nsec += 50000000;
-
-        if (ts.tv_nsec >= 1000000000)
-        {
-            ts.tv_sec++;
-            ts.tv_nsec -= 1000000000;
-        }
-
-        pthread_cond_timedwait(&f->change, &f->lock, &ts);
+        wait_for_change(f);
     }
 
     ok = f->tx_ready;
@@ -1037,6 +1217,36 @@ bool flex_prepare(void *arg)
     {
         log_msg(LOG_ERROR, "flex: the radio wouldn't take transmit audio from "
                 "tcid; not keyed");
+    }
+
+    return ok;
+}
+
+bool flex_key(void *arg, bool on)
+{
+    struct flex *f = arg;
+    int64_t until = now_ms() + KEY_MS;
+    bool ok;
+
+    pthread_mutex_lock(&f->lock);
+    f->key = on ? KEY_ON : KEY_OFF;
+    f->key_result = -1;
+
+    while (f->key_result < 0 && now_ms() < until)
+    {
+        wait_for_change(f);
+    }
+
+    ok = f->key_result == 1;
+
+    /* Too late now. An unkey is asked again by whoever wants it. */
+    f->key = KEY_NONE;
+    pthread_mutex_unlock(&f->lock);
+
+    if (!ok)
+    {
+        log_msg(on ? LOG_ERROR : LOG_DEBUG, "flex: the radio didn't accept "
+                "being %s", on ? "keyed" : "unkeyed");
     }
 
     return ok;

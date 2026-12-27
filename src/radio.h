@@ -89,6 +89,9 @@ struct radio *radio_create(const struct radio_config *cfg,
 struct radio_hooks
 {
     void *arg;
+    /* Keys and unkeys, in place of Hamlib. An unkey that isn't confirmed goes
+     * out through Hamlib as well. */
+    bool (*key)(void *arg, bool on);
     /* Makes the radio take the computer's audio. It isn't keyed if false. */
     bool (*prepare)(void *arg);
     void (*over)(void *arg);    /* off the air again, or never on it */

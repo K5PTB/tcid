@@ -1195,8 +1195,10 @@ class FlexRadio:
     That driver reports success whether or not anything reached the radio."""
 
     HANDLE = 0x12345678
+    PROGRAM = 0x11951D95        # the program that has the slice
+    PROGRAM_ID = "0F0A-TEST"
 
-    def __init__(self, dax=0):
+    def __init__(self, dax=0, refuse=None):
         self.hz = 14074000
         self.mode = "USB"
         self.xmit = 0
@@ -1204,9 +1206,11 @@ class FlexRadio:
         self.links = []
         self.away = False
         self.slice_dax = dax
-        self.tx_dax = 0
+        self.tx_dax = 0         # of the program that has the slice
+        self.bound = []         # connections that joined it
+        self.blank_key = False  # keyed by one that didn't
         self.streams = {}       # id: [type, channel, (host, port), tx]
-        self.refuse = None      # answer commands like this with an error
+        self.refuse = refuse    # answer commands like this with an error
         self.deaf = 0           # ignore this many unkeys
         self.skip = 0           # lose this many packets, once
         self.mic_on_air = False
@@ -1256,13 +1260,20 @@ class FlexRadio:
 
     def _slice(self):
         return ("slice 0 in_use=1 RF_frequency=%.6f mode=%s filter_lo=0 "
-                "filter_hi=2800 dax=%d dax_clients=0 tx=1"
-                % (self.hz / 1e6, self.mode, self.slice_dax))
+                "filter_hi=2800 dax=%d dax_clients=0 tx=1 client_handle=0x%X"
+                % (self.hz / 1e6, self.mode, self.slice_dax, self.PROGRAM))
 
     def _interlock(self):
         return ("interlock tx_client_handle=0x00000000 state=%s reason= "
                 "source= tx_allowed=1"
                 % ("TRANSMITTING" if self.xmit else "READY"))
+
+    def _transmit(self, sock):
+        """Settings are kept for each program. Whoever hasn't joined one sees
+        a blank set."""
+        bound = sock in self.bound
+        return ("transmit freq=14.074000 rfpower=%d dax=%d mic_selection=MIC"
+                % (50 if bound else 0, self.tx_dax if bound else 0))
 
     def _serve(self, sock):
         port = [None]
@@ -1289,9 +1300,16 @@ class FlexRadio:
         elif command.startswith("sub slice"):
             later = [(self._slice(), sock)]
         elif command.startswith("sub tx"):
-            later = [("transmit freq=14.074000 rfpower=50 dax=%d "
-                      "sb_monitor=0" % self.tx_dax, sock),
+            later = [(self._transmit(sock), sock),
+                     ("transmit band 5 band_name=20 rfpower=100 dax=0", sock),
                      (self._interlock(), sock)]
+        elif command.startswith("sub client"):
+            later = [("client 0x%X connected local_ptt=1 client_id=%s "
+                      "program=AetherSDR station=test"
+                      % (self.PROGRAM, self.PROGRAM_ID), sock)]
+        elif command == "client bind client_id=" + self.PROGRAM_ID:
+            self.bound.append(sock)
+            later = [(self._transmit(sock), sock)]
         elif command.startswith("slice tune"):
             self.hz = round(float(word[3]) * 1e6)
         elif command.startswith("slice set 0 mode="):
@@ -1299,7 +1317,8 @@ class FlexRadio:
         elif command.startswith("slice set 0 dax="):
             self.slice_dax = int(command.split("=")[1])
         elif command.startswith("transmit set dax="):
-            self.tx_dax = int(command[-1])
+            if sock in self.bound:
+                self.tx_dax = int(command[-1])
         elif command.startswith("stream create"):
             kind = re.search("type=([a-z_]+)", command)[1]
             channel = re.search("dax_channel=([0-9]+)", command)
@@ -1317,6 +1336,7 @@ class FlexRadio:
                 self.deaf -= 1
             else:
                 self.xmit = int(word[1])
+                self.blank_key |= self.xmit and sock not in self.bound
                 later = [(self._interlock(), None)]
         sock.sendall(("R%s|0|%s\n" % (number, body)).encode())
         for text, only in later:
@@ -1390,6 +1410,9 @@ class WithFlex(unittest.TestCase):
         c = tcid.client()
         c.ask("vfo:0,0,14100000;", "vfo:0,0,14100000")
         self.assertEqual(radio.hz, 14100000)
+        c.ask("trx:0,true;", "trx:0,true")
+        c.ask("trx:0,false;", "trx:0,false")
+        self.assertFalse(radio.blank_key)
 
         # Nothing may be confirmed once the radio has gone.
         lost = len(c.log)
@@ -1489,6 +1512,7 @@ class FlexAudio(unittest.TestCase):
                                    delta=0.003)
             wait_for("the microphone", lambda: self.radio.tx_dax == 0)
         self.assertFalse(self.radio.mic_on_air)
+        self.assertFalse(self.radio.blank_key)
         n = self.radio.counts
         self.assertGreater(sum((b - a) & 15 == 1 for a, b in zip(n, n[1:])),
                            len(n) - 3)
@@ -1507,6 +1531,30 @@ class FlexAudio(unittest.TestCase):
                 self.assertEqual(self.radio.tx_dax, 0)
                 self.tcid.stop()
                 self.radio.close()
+
+    def test_no_keying_with_the_blank_settings(self):
+        c = self.start(dax=1, refuse="client bind")
+        c.ask("trx:0,true,tci;", "trx:0,false", timeout=4)
+        c.ask("trx:0,true;", "trx:0,false", timeout=4)
+        c.ask("tune:0,true;", "tune:0,false", timeout=4)
+        self.assertEqual(self.radio.commands("xmit 1"), [])
+        self.assertTrue(self.radio.streams)     # receiving is no problem
+
+    def test_dax_was_on_already(self):
+        """AetherSDR does that in a digital mode. It isn't tcid's to undo."""
+        c = self.start(dax=1)
+        self.radio.tx_dax = 1
+        self.tcid.stop()
+        self.radio.sent.clear()
+        self.tcid = Tcid("-m", "23005", "-r", "localhost", "--audio", "radio")
+        self.addCleanup(self.tcid.stop)
+        self.tcid.wait_log("receiving slice A")
+        c = self.tcid.client()
+        c.ask("trx:0,true,tci;", "trx:0,true")
+        c.ask("trx:0,false;", "trx:0,false")
+        self.tcid.stop()
+        self.assertEqual(self.radio.commands("transmit set"), [])
+        self.assertEqual(self.radio.tx_dax, 1)
 
     def test_unkey_while_getting_ready(self):
         c = self.start(dax=1)

@@ -1047,6 +1047,22 @@ static void stop_cw(struct radio *r)
     r->cw_sending = false;
 }
 
+static int set_ptt(struct radio *r, ptt_t ptt)
+{
+    if (r->hooks.key)
+    {
+        bool ok = r->hooks.key(r->hooks.arg, ptt != RIG_PTT_OFF);
+
+        /* Not twice for the same reason: the first try didn't do it. */
+        if (ptt != RIG_PTT_OFF || (ok && !r->unkey_logged_at))
+        {
+            return ok ? RIG_OK : -RIG_ERJCTED;
+        }
+    }
+
+    return rig_set_ptt(r->rig, RIG_VFO_CURR, ptt);
+}
+
 /* One attempt to unkey. It counts only when the radio confirms it, or, if
  * the radio can't say, when it accepted the command. */
 static bool try_unkey(struct radio *r)
@@ -1058,8 +1074,7 @@ static bool try_unkey(struct radio *r)
         stop_cw(r);
     }
 
-    if (!worked(r, rig_set_ptt(r->rig, RIG_VFO_CURR, RIG_PTT_OFF),
-                "unkey"))
+    if (!worked(r, set_ptt(r, RIG_PTT_OFF), "unkey"))
     {
         return false;
     }
@@ -1175,8 +1190,7 @@ static bool do_key(struct radio *r, const struct radio_req *req)
 
     /* Some radios take the audio from their data input when told this way. For
      * all others Hamlib makes it a plain "on". */
-    if (!worked(r, rig_set_ptt(r->rig, RIG_VFO_CURR,
-                               req->a ? RIG_PTT_ON_DATA : RIG_PTT_ON), "key"))
+    if (!worked(r, set_ptt(r, req->a ? RIG_PTT_ON_DATA : RIG_PTT_ON), "key"))
     {
         pthread_mutex_lock(&r->lock);
         r->want_unkey = true;
