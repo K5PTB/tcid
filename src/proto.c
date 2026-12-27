@@ -763,7 +763,9 @@ static void receiver_command(struct proto *p, unsigned client,
             continue;
         }
 
-        if (param == P_COUNT || (!info->can_get[param] && !info->can_set[param]
+        /* Not known and never will be, unless a client tries to set it. */
+        if (param == P_COUNT || (!info->can_get[param]
+                                 && (!info->can_set[param] || cmd->argc < 2)
                                  && !rstate_get(p->radio[r].state,
                                                 param).known))
         {
@@ -1048,7 +1050,13 @@ void proto_event(struct proto *p, int r, const struct radio_event *ev,
 
         /* A change goes to everyone on the next tick, this client included.
          * Without one the client still needs to hear the real value. */
-        if (!rstate_is_dirty(s, ev->param))
+        if (!ev->ok && !rstate_get(s, ev->param).known)
+        {
+            /* A switch the radio wouldn't turn on is off. */
+            add_switch(&t, r, ev->param, false);
+            send_to(p, ev->client, &t);
+        }
+        else if (!rstate_is_dirty(s, ev->param))
         {
             reply(p, ev->client, r, ev->param);
         }

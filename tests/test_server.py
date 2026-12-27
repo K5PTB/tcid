@@ -616,6 +616,145 @@ class WithRadio(unittest.TestCase):
         c.wait("tx_enable:0,true", timeout=15)
 
 
+class CivRadio:
+    """A radio with Icom-style CAT that lacks many settings, modeled on a
+    Xiegu X6200 with OpenX6X00 firmware. What it lacks it refuses."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.hz = [14074000, 7074000]
+        self.mode = [1, 1]
+        self.ptt = 0
+        self.levels = {1: 128, 0x0A: 128}
+        self.funcs = {0x22: 0, 0x40: 0}
+        self.asked = []
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.port = self.listener.getsockname()[1]
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def count(self, start):
+        with self.lock:
+            return len([x for x in self.asked if x.startswith(start)])
+
+    def _serve(self):
+        while True:
+            try:
+                sock, _ = self.listener.accept()
+            except OSError:
+                return
+            buf = b""
+            while True:
+                try:
+                    data = sock.recv(4096)
+                except OSError:
+                    break
+                if not data:
+                    break
+                buf += data
+                while b"\xfd" in buf:
+                    frame, buf = buf.split(b"\xfd", 1)
+                    body = frame.lstrip(b"\xfe")[2:]
+                    with self.lock:
+                        self.asked.append(body.hex(" "))
+                        answer = self._answer(body)
+                    sock.sendall(frame + b"\xfd" + b"\xfe\xfe\xe0\xa4"
+                                 + answer + b"\xfd")
+
+    @staticmethod
+    def _bcd(value, size):
+        digits = "%0*d" % (size * 2, value)
+        return bytes(int(digits[i:i + 2], 16) for i in range(0, size * 2, 2))
+
+    def _answer(self, body):
+        ok, no = b"\xfb", b"\xfa"
+        c, rest = body[0], body[1:]
+        if c in (0x03, 0x25):
+            vfo = rest[0] if c == 0x25 else 0
+            if len(rest) > 1:
+                self.hz[vfo] = int(rest[1:][::-1].hex())
+                return ok
+            return body + self._bcd(self.hz[vfo], 5)[::-1]
+        if c == 0x05:
+            self.hz[0] = int(rest[::-1].hex())
+            return ok
+        if c == 0x04:
+            return body + bytes([self.mode[0], 1])
+        if c == 0x06:
+            self.mode[0] = rest[0]
+            return ok
+        if c == 0x26:
+            if len(rest) > 1:
+                self.mode[rest[0]] = rest[1]
+                return ok
+            return body + bytes([self.mode[rest[0]], 0, 1])
+        if c == 0x19:
+            return body + b"\xa4"
+        if c == 0x1A and rest == b"\x03":
+            return body + b"\x31"
+        if c == 0x1C and rest[:1] == b"\x00":
+            if len(rest) > 1:
+                self.ptt = rest[1]
+                return ok
+            return body + bytes([self.ptt])
+        if c == 0x15 and rest in (b"\x02", b"\x11", b"\x12"):
+            return body + self._bcd(60, 2)
+        for group, values in ((0x14, self.levels), (0x16, self.funcs)):
+            if c == group and rest[0] in values:
+                size = 2 if c == 0x14 else 1
+                if len(rest) > 1:
+                    values[rest[0]] = int(rest[1:].hex())
+                    return ok
+                return body + self._bcd(values[rest[0]], size)
+        return no
+
+    def close(self):
+        self.listener.close()
+
+
+class WithPlainRadio(unittest.TestCase):
+    """tcid and a radio that lacks many settings."""
+
+    def setUp(self):
+        self.radio = CivRadio()
+        self.addCleanup(self.radio.close)
+        self.tcid = Tcid("-m", "3091", "-r", "127.0.0.1:%d" % self.radio.port)
+        self.addCleanup(self.tcid.stop)
+
+    def test_operator_is_followed(self):
+        c = self.tcid.client()
+        c.run(1.5)
+        self.radio.hz[0] = 14100000
+        c.wait("vfo:0,0,14100000", timeout=1.5)
+        self.radio.mode[0] = 3
+        c.wait("modulation:0,cw", timeout=1.5)
+        self.radio.ptt = 1
+        c.wait("trx:0,true", timeout=1.5)
+        self.radio.ptt = 0
+        c.wait("trx:0,false", timeout=1.5, start=c.log.index("trx:0,true"))
+
+    def test_refused_settings_are_left_alone(self):
+        c = self.tcid.client()
+        c.run(4)
+        refused = "16 41"       # automatic notch
+        before = self.radio.count(refused)
+        self.assertLessEqual(before, 4)
+        useful = self.radio.count("16 22")
+        c.run(1.5)
+        self.assertEqual(self.radio.count(refused), before)
+        self.assertGreater(self.radio.count("16 22"), useful)
+        # A setting it doesn't have is off, and can't be turned on.
+        self.assertIsNone(c.last("rx_anf_enable"))
+        c.ask("rx_anf_enable:0;", "rx_anf_enable:0,false")
+        c.ask("rx_anf_enable:0,true;", "rx_anf_enable:0,false")
+
+    def test_key_and_unkey(self):
+        c = self.tcid.client()
+        c.ask("trx:0,true;", "trx:0,true")
+        self.assertEqual(self.radio.ptt, 1)
+        c.ask("trx:0,false;", "trx:0,false")
+        self.assertEqual(self.radio.ptt, 0)
+
+
 def all_tests(suite):
     for item in suite:
         if isinstance(item, unittest.TestSuite):

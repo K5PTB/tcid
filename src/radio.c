@@ -34,6 +34,7 @@
 #define STOP_UNKEY_MS      3000
 #define SLOW_PER_CYCLE     2
 #define REQS_PER_POLL      5
+#define REFUSALS           3    /* before a setting is taken as missing */
 
 enum step
 {
@@ -85,6 +86,8 @@ struct radio
     int64_t cycle_at;
     int step;                   /* place in the cycle */
     int slow;                   /* next of the slow steps */
+    bool answered[P_COUNT];     /* the radio has reported this one */
+    int refused[P_COUNT];
     bool first_pass;            /* reading everything once, without pauses */
     int reqs_since_poll;
     int64_t last_rit;
@@ -376,6 +379,30 @@ static bool worked(struct radio *r, int rc, const char *what)
     return false;
 }
 
+/* As worked(), for reading `p`. A driver covers a family of radios, and may
+ * list settings this one refuses every time. Those are not asked again. */
+static bool got(struct radio *r, enum param p, int rc, const char *what)
+{
+    struct radio_event found = { EV_INFO, REQ_SET, P_FREQ, 0, true };
+
+    if (rc == RIG_OK)
+    {
+        r->answered[p] = true;
+    }
+    else if ((never_works(rc) || rc == -RIG_ERJCTED) && !r->answered[p]
+             && ++r->refused[p] >= REFUSALS)
+    {
+        log_msg(LOG_DEBUG, "%s: has no %s", r->info.name, what);
+        r->info.can_get[p] = false;
+        pthread_mutex_lock(&r->lock);
+        r->shared_info = r->info;
+        pthread_mutex_unlock(&r->lock);
+        post(r, &found);
+    }
+
+    return worked(r, rc, what);
+}
+
 static bool set_func(struct radio *r, setting_t func, bool on)
 {
     return worked(r, rig_set_func(r->rig, RIG_VFO_CURR, func, on),
@@ -387,8 +414,8 @@ static bool get_func(struct radio *r, enum param p, setting_t func)
     int on = 0;
 
     if (!r->info.can_get[p]
-            || !worked(r, rig_get_func(r->rig, RIG_VFO_CURR, func, &on),
-                       rig_strfunc(func)))
+            || !got(r, p, rig_get_func(r->rig, RIG_VFO_CURR, func, &on),
+                    rig_strfunc(func)))
     {
         return false;
     }
@@ -408,8 +435,8 @@ static bool get_level(struct radio *r, enum param p, setting_t level,
 {
     memset(val, 0, sizeof(*val));
     return r->info.can_get[p]
-           && worked(r, rig_get_level(r->rig, RIG_VFO_CURR, level, val),
-                     rig_strlevel(level));
+           && got(r, p, rig_get_level(r->rig, RIG_VFO_CURR, level, val),
+                  rig_strlevel(level));
 }
 
 static setting_t func_of(enum param p)
@@ -471,9 +498,9 @@ static void get_offset(struct radio *r, enum param p)
     shortfreq_t hz = 0;
 
     if (!r->info.can_get[p]
-            || !worked(r, rit ? rig_get_rit(r->rig, RIG_VFO_CURR, &hz)
-                       : rig_get_xit(r->rig, RIG_VFO_CURR, &hz),
-                       rit ? "get_rit" : "get_xit"))
+            || !got(r, p, rit ? rig_get_rit(r->rig, RIG_VFO_CURR, &hz)
+                    : rig_get_xit(r->rig, RIG_VFO_CURR, &hz),
+                    rit ? "RIT" : "XIT"))
     {
         return;
     }
@@ -560,8 +587,8 @@ static void get_split(struct radio *r)
     vfo_t tx = RIG_VFO_NONE;
 
     if (r->info.can_get[P_SPLIT]
-            && worked(r, rig_get_split_vfo(r->rig, RIG_VFO_CURR, &split, &tx),
-                      "get_split"))
+            && got(r, P_SPLIT, rig_get_split_vfo(r->rig, RIG_VFO_CURR, &split,
+                   &tx), "split"))
     {
         rstate_set(&r->state, P_SPLIT, split != RIG_SPLIT_OFF, 0);
     }
@@ -1111,6 +1138,8 @@ static void try_open(struct radio *r)
     r->slow = S_FIRST_SLOW;
     r->first_pass = true;
     r->ptt_answered = false;
+    memset(r->answered, 0, sizeof(r->answered));
+    memset(r->refused, 0, sizeof(r->refused));
     r->cycle_at = now_ms();
     read_info(r);
     post(r, &found);
@@ -1229,6 +1258,7 @@ static bool slow_step_useful(const struct radio *r, int s)
 
 static void poll_step(struct radio *r)
 {
+    bool all_done = false;
     int tries;
 
     switch (r->step)
@@ -1262,7 +1292,11 @@ static void poll_step(struct radio *r)
         {
             int s = r->slow;
 
-            r->slow = s + 1 < S_COUNT ? s + 1 : S_FIRST_SLOW;
+            if (++r->slow == S_COUNT)
+            {
+                r->slow = S_FIRST_SLOW;
+                all_done = true;
+            }
 
             if (slow_step_useful(r, s))
             {
@@ -1278,7 +1312,7 @@ static void poll_step(struct radio *r)
 
     if (r->first_pass && r->step >= S_FIRST_SLOW)
     {
-        r->first_pass = r->slow != S_FIRST_SLOW;
+        r->first_pass = !all_done;
         return;
     }
 
