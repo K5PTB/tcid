@@ -57,7 +57,11 @@ class Tcid:
         self.reader = threading.Thread(target=self._read, daemon=True)
         self.reader.start()
         if wait:
-            self.wait_log(wait)
+            try:
+                self.wait_log(wait)
+            except AssertionError:
+                self.stop()     # or it would stay behind
+                raise
             time.sleep(0.3)     # the first pass over the settings
 
     def _read(self):
@@ -1194,6 +1198,7 @@ class FlexRadio:
 
     def __init__(self, dax=0):
         self.hz = 14074000
+        self.mode = "USB"
         self.xmit = 0
         self.sent = []          # (time, command), without the pings
         self.links = []
@@ -1240,17 +1245,19 @@ class FlexRadio:
             threading.Thread(target=self._serve, args=(sock,),
                              daemon=True).start()
 
-    def _tell(self, text, only=None):
+    def _tell(self, text, only=None, but=None):
         for sock in [only] if only else list(self.links):
+            if sock is but:
+                continue
             try:
                 sock.sendall(("S%X|%s\n" % (self.HANDLE, text)).encode())
             except OSError:
                 pass
 
     def _slice(self):
-        return ("slice 0 in_use=1 RF_frequency=%.6f mode=USB filter_lo=0 "
+        return ("slice 0 in_use=1 RF_frequency=%.6f mode=%s filter_lo=0 "
                 "filter_hi=2800 dax=%d dax_clients=0 tx=1"
-                % (self.hz / 1e6, self.slice_dax))
+                % (self.hz / 1e6, self.mode, self.slice_dax))
 
     def _interlock(self):
         return ("interlock tx_client_handle=0x00000000 state=%s reason= "
@@ -1287,6 +1294,8 @@ class FlexRadio:
                      (self._interlock(), sock)]
         elif command.startswith("slice tune"):
             self.hz = round(float(word[3]) * 1e6)
+        elif command.startswith("slice set 0 mode="):
+            self.mode = command.split("=")[1]
         elif command.startswith("slice set 0 dax="):
             self.slice_dax = int(command.split("=")[1])
         elif command.startswith("transmit set dax="):
@@ -1312,6 +1321,9 @@ class FlexRadio:
         sock.sendall(("R%s|0|%s\n" % (number, body)).encode())
         for text, only in later:
             self._tell(text, only)
+        if command.startswith(("slice tune", "slice set")):
+            # Everyone but the one who changed it hears of it.
+            self._tell(self._slice(), but=sock)
 
     def _play(self):
         """A 1000 Hz tone on every receive stream, 24 kHz stereo."""
@@ -1460,6 +1472,7 @@ class FlexAudio(unittest.TestCase):
         self.tcid.stop()
         self.assertEqual(self.radio.slice_dax, 0)
         self.assertEqual(self.radio.commands("transmit|xmit"), [])
+        self.assertFalse(self.tcid.has("error"))
 
     def test_transmit(self):
         c = self.start(dax=1)

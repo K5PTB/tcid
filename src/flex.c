@@ -87,6 +87,7 @@ struct flex
     int rx_channel;
     unsigned rx_seq;            /* of the command that creates it */
     int64_t rx_retry_at;
+    unsigned bye_seq;           /* of the last command of all */
     int rx_count;               /* of the last packet, -1 = none */
     struct resampler up;
 
@@ -246,7 +247,11 @@ static void on_answer(struct flex *f, const char *line)
         return;
     }
 
-    if (seq == f->rx_seq)
+    if (seq == f->bye_seq)
+    {
+        f->bye_seq = 0;
+    }
+    else if (seq == f->rx_seq)
     {
         f->rx_seq = 0;
         f->rx_id = code ? 0 : (uint32_t) strtoul(body, NULL, 16);
@@ -884,14 +889,13 @@ static void say_goodbye(struct flex *f)
 
     /* Closing with answers still to come could cost the radio the last
      * commands. */
-    f->rx_seq = last;
+    f->bye_seq = last;
 
-    while (last && f->tcp >= 0 && f->rx_seq == last && now_ms() < until)
+    while (last && f->tcp >= 0 && f->bye_seq && now_ms() < until)
     {
         struct pollfd pfd = { f->tcp, POLLIN, 0 };
 
         poll(&pfd, 1, 20);
-        f->rx_channel = 0;
         read_text(f);
     }
 
