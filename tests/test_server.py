@@ -809,6 +809,110 @@ class WithPlainRadio(unittest.TestCase):
         self.assertEqual(self.radio.ptt, 0)
 
 
+class FlexRadio:
+    """The little of a FlexRadio that Hamlib's SmartSDR driver uses. That
+    driver reports success whether or not anything reached the radio."""
+
+    def __init__(self):
+        self.hz = 14074000
+        self.xmit = 0
+        self.sent = []
+        self.links = []
+        self.away = False
+        # Hamlib insists on this port.
+        self.listener = socket.create_server(("127.0.0.1", 4992))
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        while True:
+            try:
+                sock, _ = self.listener.accept()
+            except OSError:
+                return
+            if self.away:
+                sock.close()
+                continue
+            self.links.append(sock)
+            threading.Thread(target=self._serve, args=(sock,),
+                             daemon=True).start()
+
+    def _serve(self, sock):
+        try:
+            sock.sendall(b"V1.4.0.0\nH12345678\n")
+            for line in sock.makefile("r"):
+                number, _, command = line.strip().partition("|")
+                self.sent.append(command)
+                sock.sendall(("R%s|0|\n" % number[1:]).encode())
+                word = command.split()
+                if command.startswith("sub slice"):
+                    sock.sendall((
+                        "S1|slice 0 in_use=1 RF_frequency=%.6f mode=USB "
+                        "filter_lo=0 filter_hi=2800 tx=1\n"
+                        % (self.hz / 1e6)).encode())
+                elif command.startswith("slice tune"):
+                    self.hz = round(float(word[3]) * 1e6)
+                elif word[0] == "xmit":
+                    self.xmit = int(word[1])
+        except (OSError, ValueError):
+            pass
+
+    def drop(self):
+        self.away = True
+        for sock in self.links:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        self.links = []
+
+    def close(self):
+        self.drop()
+        self.listener.close()
+
+
+class WithFlex(unittest.TestCase):
+    def test_lost_connection(self):
+        """One test, because the port is fixed."""
+        try:
+            radio = FlexRadio()
+        except OSError:
+            self.skipTest("port 4992 is in use")
+        self.addCleanup(radio.close)
+        tcid = Tcid("-m", "23005", "-r", "localhost")
+        self.addCleanup(tcid.stop)
+        c = tcid.client()
+        c.ask("vfo:0,0,14100000;", "vfo:0,0,14100000")
+        self.assertEqual(radio.hz, 14100000)
+
+        # Nothing may be confirmed once the radio has gone.
+        lost = len(c.log)
+        radio.drop()
+        c.wait("tx_enable:0,false", start=lost, timeout=3)
+        c.send("vfo:0,0,14200000;")
+        c.run(0.5)
+        self.assertNotIn("vfo:0,0,14200000", c.log)
+        c.ask("trx:0,true;", "trx:0,false")
+        back = len(c.log)
+        radio.away = False
+        c.wait("tx_enable:0,true", start=back, timeout=10)
+        c.ask("vfo:0,0,14200000;", "vfo:0,0,14200000")
+        self.assertEqual(radio.hz, 14200000)
+
+        # It goes while transmitting: unkeyed as soon as it is back, and not
+        # reported before that.
+        c.ask("trx:0,true;", "trx:0,true")
+        self.assertEqual(radio.xmit, 1)
+        lost = len(c.log)
+        radio.drop()
+        c.send("trx:0,false;")
+        c.run(1.5)
+        self.assertNotIn("trx:0,false", c.log[lost:])
+        self.assertEqual(radio.xmit, 1)
+        radio.away = False
+        c.wait("trx:0,false", start=lost, timeout=10)
+        self.assertEqual(radio.xmit, 0)
+
+
 def all_tests(suite):
     for item in suite:
         if isinstance(item, unittest.TestSuite):

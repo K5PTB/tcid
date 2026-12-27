@@ -15,6 +15,12 @@
 #include <strings.h>
 #include <time.h>
 
+#ifndef _WIN32
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#endif
+
 /* Hamlib 4.6 has this in rig.h. */
 #if __has_include(<hamlib/rig_state.h>)
 #include <hamlib/rig_state.h>
@@ -357,6 +363,57 @@ bool radio_submit(struct radio *r, const struct radio_req *req)
 }
 
 /* ---- talking to the radio ---- */
+
+/* Some drivers (4.7.2, smartsdr.c) report success even when the connection
+ * to a networked radio is gone, so tcid looks at the connection itself. */
+static bool connection_lost(struct radio *r)
+{
+#ifndef _WIN32
+    char c;
+    ssize_t n;
+
+    if (r->rig->state.rigport.type.rig != RIG_PORT_NETWORK)
+    {
+        return false;
+    }
+
+    n = recv(r->rig->state.rigport.fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+    return n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK
+                      && errno != EINTR);
+#else
+    (void) r;
+    return false;
+#endif
+}
+
+/* Makes the system notice within about 15 seconds that the other end of a
+ * connection has vanished without a word. */
+static void watch_connection(struct radio *r)
+{
+#ifndef _WIN32
+    int fd = r->rig->state.rigport.fd;
+    int on = 1;
+    int idle = 5;
+    int interval = 3;
+    int count = 3;
+
+    if (r->rig->state.rigport.type.rig != RIG_PORT_NETWORK)
+    {
+        return;
+    }
+
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on));
+#ifdef __APPLE__
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &idle, sizeof(idle));
+#else
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+#endif
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(interval));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &count, sizeof(count));
+#else
+    (void) r;
+#endif
+}
 
 /* The driver has the call, but this radio, or the way it is connected,
  * doesn't support it. */
@@ -939,6 +996,12 @@ static bool try_unkey(struct radio *r)
         }
     }
 
+    if (connection_lost(r))
+    {
+        r->link_errors = LOST_AFTER;
+        return false;
+    }
+
     r->keyed = false;
     rstate_set(&r->state, P_TRX, 0, 0);
     forget_tx_meters(r);
@@ -1022,8 +1085,9 @@ static void do_request(struct radio *r, const struct radio_req *req)
     case REQ_SET:
         ok = set_param(r, req->param, req->a, req->b);
 
-        if (!r->open)
+        if (!r->open || connection_lost(r))
         {
+            ok = false;
             break;
         }
 
@@ -1169,6 +1233,7 @@ static bool renew_handle(struct radio *r)
     if (make_rig(r, err, sizeof(err)) && rig_open(r->rig) == RIG_OK)
     {
         rig_set_cache_timeout_ms(r->rig, HAMLIB_CACHE_ALL, 0);
+        watch_connection(r);
         return true;
     }
 
@@ -1226,6 +1291,7 @@ static void try_open(struct radio *r)
 
     /* Every poll must ask the radio, not Hamlib's memory of it. */
     rig_set_cache_timeout_ms(r->rig, HAMLIB_CACHE_ALL, 0);
+    watch_connection(r);
     r->open = true;
     r->reopen_ms = REOPEN_MIN_MS;
     r->link_errors = 0;
@@ -1467,6 +1533,11 @@ static void *radio_thread(void *arg)
     while (!r->stopping)
     {
         int64_t now = now_ms();
+
+        if (r->open && connection_lost(r))
+        {
+            r->link_errors = LOST_AFTER;
+        }
 
         if (r->open && r->link_errors >= LOST_AFTER)
         {
