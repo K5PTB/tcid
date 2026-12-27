@@ -627,6 +627,8 @@ class CivRadio:
         self.ptt = 0
         self.levels = {1: 128, 0x0A: 128}
         self.funcs = {0x22: 0, 0x40: 0}
+        self.width = 0x31
+        self.width_can_be_set = False
         self.asked = []
         self.listener = socket.create_server(("127.0.0.1", 0))
         self.port = self.listener.getsockname()[1]
@@ -689,8 +691,13 @@ class CivRadio:
             return body + bytes([self.mode[rest[0]], 0, 1])
         if c == 0x19:
             return body + b"\xa4"
-        if c == 0x1A and rest == b"\x03":
-            return body + b"\x31"
+        if c == 0x1A and rest[:1] == b"\x03":
+            if len(rest) == 1:
+                return body + bytes([self.width])
+            if not self.width_can_be_set:
+                return no
+            self.width = rest[1]
+            return ok
         if c == 0x1C and rest[:1] == b"\x00":
             if len(rest) > 1:
                 self.ptt = rest[1]
@@ -731,6 +738,53 @@ class WithPlainRadio(unittest.TestCase):
         c.wait("trx:0,true", timeout=1.5)
         self.radio.ptt = 0
         c.wait("trx:0,false", timeout=1.5, start=c.log.index("trx:0,true"))
+
+    def start_in_cw(self):
+        self.radio.mode[0] = 3
+        c = self.tcid.client()
+        c.wait("modulation:0,cw")
+        c.run(0.6)
+        return c, c.last("rx_filter_band")
+
+    def test_refused_filter(self):
+        """Hamlib says it worked, and goes on repeating the wrong width."""
+        c, real = self.start_in_cw()
+        for _ in range(2):
+            start = len(c.log)
+            c.ask("rx_filter_band:0,-250,250;", real)
+            c.run(1.0)
+            self.assertNotIn("rx_filter_band:0,-250,250", c.log[start:])
+        # It was found out once. After that the radio isn't bothered.
+        self.assertEqual(self.radio.count("1a 03 "), 1)
+        opened = self.radio.count("19 00")
+        c.ask("rx_filter_band:0,-100,100;", real)
+        self.assertEqual(self.radio.count("19 00"), opened)
+        # And everything else still works.
+        c.ask("vfo:0,0,14030000;", "vfo:0,0,14030000")
+        c.ask("trx:0,true;", "trx:0,true")
+        c.ask("trx:0,false;", "trx:0,false")
+
+    def test_filter_that_can_be_set(self):
+        self.radio.width_can_be_set = True
+        c, _ = self.start_in_cw()
+        c.ask("rx_filter_band:0,-250,250;", "rx_filter_band:0,-250,250")
+        opened = self.radio.count("19 00")
+        c.ask("rx_filter_band:0,-150,150;", "rx_filter_band:0,-150,150")
+        c.run(1.0)
+        self.assertEqual(c.last("rx_filter_band"),
+                         "rx_filter_band:0,-150,150")
+        self.assertEqual(self.radio.count("19 00"), opened)
+
+    def test_filter_is_not_tried_while_transmitting(self):
+        c, real = self.start_in_cw()
+        c.ask("trx:0,true;", "trx:0,true")
+        opened = self.radio.count("19 00")
+        c.ask("rx_filter_band:0,-250,250;", real)
+        c.run(0.5)
+        self.assertEqual(self.radio.count("1a 03 "), 0)
+        self.assertEqual(self.radio.count("19 00"), opened)
+        self.assertEqual(self.radio.ptt, 1)
+        c.ask("trx:0,false;", "trx:0,false")
 
     def test_refused_settings_are_left_alone(self):
         c = self.tcid.client()

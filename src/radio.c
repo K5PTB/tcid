@@ -88,6 +88,8 @@ struct radio
     int slow;                   /* next of the slow steps */
     bool answered[P_COUNT];     /* the radio has reported this one */
     int refused[P_COUNT];
+    rmode_t filter_works;       /* modes in which a filter change was real */
+    rmode_t filter_fixed;       /* modes in which it was not */
     bool first_pass;            /* reading everything once, without pauses */
     int reqs_since_poll;
     int64_t last_rit;
@@ -232,6 +234,8 @@ static bool rit_by_offset(const struct radio *r, enum param on)
 
     return !r->info.can_set[on] && r->info.can_set[offset];
 }
+
+static bool renew_handle(struct radio *r);
 
 /* ---- queue and events ---- */
 
@@ -762,6 +766,64 @@ static bool set_percent(struct radio *r, setting_t level, int64_t percent)
     return set_level(r, level, val);
 }
 
+/* Sets the filter width, and finds out whether that was true.
+ *
+ * When an Icom-style radio refuses a width, Hamlib (4.7.2, icom_set_dsp_flt)
+ * reports success, stops asking the radio for its width and answers with the
+ * one that was refused. Only a new handle asks again, so the first change in
+ * each mode is checked with one. */
+static bool set_filter(struct radio *r, rmode_t mode, int width)
+{
+    struct pval before = rstate_get(&r->state, P_FILTER);
+    struct pval after;
+    int was = (int)(before.b - before.a);
+    /* Hamlib's dummies live in the handle: a new one would be a new radio. */
+    bool check = r->info.can_get[P_FILTER] && !(r->filter_works & mode)
+                 && r->rig->caps->port_type != RIG_PORT_NONE;
+
+    if ((r->filter_fixed & mode)
+            || (check && (r->keyed || rstate_on(&r->state, P_TRX))))
+    {
+        return false;
+    }
+
+    if (!worked(r, rig_set_mode(r->rig, RIG_VFO_CURR, mode,
+                                (pbwidth_t) width), "set_mode"))
+    {
+        return false;
+    }
+
+    if (!check)
+    {
+        return true;
+    }
+
+    if (!renew_handle(r))
+    {
+        return false;
+    }
+
+    get_mode(r);
+    after = rstate_get(&r->state, P_FILTER);
+
+    if (!before.known || !after.known || after.b - after.a != was)
+    {
+        r->filter_works |= mode;
+        return true;
+    }
+
+    /* Not changed. A width close to the old one may have been rounded to it,
+     * which says nothing. */
+    if (abs(width - was) > 100 && abs(width - was) > was / 5)
+    {
+        log_msg(LOG_INFO, "%s: its filter width can't be set in this mode",
+                r->info.name);
+        r->filter_fixed |= mode;
+    }
+
+    return false;
+}
+
 static bool set_param(struct radio *r, enum param p, int64_t a, int64_t b)
 {
     struct pval mode = rstate_get(&r->state, P_MODE);
@@ -785,10 +847,7 @@ static bool set_param(struct radio *r, enum param p, int64_t a, int64_t b)
                                       RIG_PASSBAND_NOCHANGE), "set_mode");
 
     case P_FILTER:
-        return mode.known
-               && worked(r, rig_set_mode(r->rig, RIG_VFO_CURR,
-                                         (rmode_t) mode.a,
-                                         (pbwidth_t)(b - a)), "set_mode");
+        return mode.known && set_filter(r, (rmode_t) mode.a, (int)(b - a));
 
     case P_SPLIT:
         return worked(r, rig_set_split_vfo(r->rig, RIG_VFO_CURR,
@@ -963,6 +1022,11 @@ static void do_request(struct radio *r, const struct radio_req *req)
     case REQ_SET:
         ok = set_param(r, req->param, req->a, req->b);
 
+        if (!r->open)
+        {
+            break;
+        }
+
         if (r->info.can_get[req->param] || rit_by_offset(r, req->param))
         {
             refresh(r, req->param);
@@ -1092,6 +1156,38 @@ static void lost(struct radio *r)
     }
 }
 
+/* Closes the radio and opens it again with nothing remembered. Not for use
+ * while it is transmitting. */
+static bool renew_handle(struct radio *r)
+{
+    char err[256];
+
+    rig_close(r->rig);
+    rig_cleanup(r->rig);
+    r->rig = NULL;
+
+    if (make_rig(r, err, sizeof(err)) && rig_open(r->rig) == RIG_OK)
+    {
+        rig_set_cache_timeout_ms(r->rig, HAMLIB_CACHE_ALL, 0);
+        return true;
+    }
+
+    if (r->rig)
+    {
+        rig_cleanup(r->rig);
+        r->rig = NULL;
+    }
+
+    log_msg(LOG_ERROR, "%s: lost while reopening it; will keep trying",
+            r->info.name);
+    r->open = false;
+    r->link_errors = 0;
+    r->reopen_ms = REOPEN_MIN_MS;
+    r->reopen_at = now_ms();
+    rstate_set(&r->state, P_TX_ENABLE, 0, 0);
+    return false;
+}
+
 static void try_open(struct radio *r)
 {
     struct radio_event found = { EV_INFO, REQ_SET, P_FREQ, 0, true };
@@ -1140,6 +1236,7 @@ static void try_open(struct radio *r)
     r->ptt_answered = false;
     memset(r->answered, 0, sizeof(r->answered));
     memset(r->refused, 0, sizeof(r->refused));
+    r->filter_works = r->filter_fixed = 0;
     r->cycle_at = now_ms();
     read_info(r);
     post(r, &found);
