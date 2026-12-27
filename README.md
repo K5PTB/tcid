@@ -12,9 +12,9 @@ It also carries the radio's audio, both ways, over the same connection. A progra
 that uses tcid needs no sound device or virtual audio cable of its own.
 
 **Status:** early. It controls one radio. Control has been tried with a Xiegu
-X6200 and a FLEX-6500, and audio both ways with the X6200 on a Raspberry Pi 5
-(Debian 13). Audio straight from a FlexRadio has been tested only with a simulated
-one.
+X6200 and a FLEX-6500. Audio has worked both ways with the X6200 on a Raspberry Pi
+5 (Debian 13), with the FLEX-6500 directly on macOS, and with the FLEX-6500 through
+SmartSDR on Windows 11. WSJT-X has received through it.
 
 ## Build
 
@@ -116,8 +116,11 @@ tcid has to run on the same computer, for the DAX devices.
 - There is no S-meter: Hamlib's driver doesn't have it.
 - On Windows the DAX devices of SmartSDR 4 are called `DAX RX 1 (FlexRadio DAX)` and
   `DAX TX (FlexRadio DAX)`.
-- This has been tried only with a simulated CAT port and, reading only, with
-  AetherSDR's.
+- A CAT port of SmartSDR belongs to one slice and takes one program at a time. When
+  several tried it at once, it stopped answering until SmartSDR CAT was restarted.
+- Make sure the DAX device is the one of the same slice. tcid can't tell.
+- Tried on Windows 11 with SmartSDR 4.3 and a FLEX-6500 on the local network, both
+  ways. Not yet over SmartLink. With AetherSDR, only reading through its CAT port.
 
 ### Radios with a sound card
 
