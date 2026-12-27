@@ -1871,8 +1871,10 @@ def all_tests(suite):
 
 def run_apart(name):
     """Most of a test is waiting, so each runs in a process of its own."""
-    done = subprocess.run([sys.executable, __file__, TCID, RIGCTLD or "-",
-                           name], capture_output=True, text=True, timeout=120)
+    # Also for test_spec.py, which borrows this.
+    done = subprocess.run([sys.executable, os.path.abspath(sys.argv[0]), TCID,
+                           RIGCTLD or "-", name],
+                          capture_output=True, text=True, timeout=120)
     return name, done.returncode, done.stderr
 
 

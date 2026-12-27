@@ -11,4 +11,10 @@ if(Python3_Interpreter_FOUND)
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_server.py
             $<TARGET_FILE:tcid> ${RIGCTLD})
   set_tests_properties(server PROPERTIES TIMEOUT 300)
+
+  # Every command of the specification. Only on request: ctest -C spec -R spec
+  add_test(NAME spec CONFIGURATIONS spec
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_spec.py
+            $<TARGET_FILE:tcid> ${RIGCTLD})
+  set_tests_properties(spec PROPERTIES TIMEOUT 300)
 endif()

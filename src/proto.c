@@ -147,6 +147,7 @@ static void add_param(struct proto *p, struct text *t, int r, enum param param)
 {
     struct pval v = rstate_get(p->radio[r].state, param);
     char mode[32];
+    int channel;
 
     if (!v.known)
     {
@@ -236,6 +237,17 @@ static void add_param(struct proto *p, struct text *t, int r, enum param param)
         {
             add(t, "cw_macros_speed:%lld;cw_keyer_speed:%lld;",
                 (long long) v.a, (long long) v.a);
+        }
+
+        break;
+
+    case P_LOCK:
+        add_switch(t, r, param, v.a != 0);
+
+        /* The lock of a radio holds the dial, whichever VFO is on it. */
+        for (channel = 0; channel < p->radio[r].info->channels; channel++)
+        {
+            add(t, "vfo_lock:%d,%d,%s;", r, channel, ON_OFF(v.a));
         }
 
         break;

@@ -166,8 +166,9 @@ tcid adds no commands of its own.
   means not known.
 - **CW text** goes to the radio's own keyer. Speed changes inside a text (`<` and
   `>`) and joined letters (`|SK|`) are sent as plain text. A callsign can't be
-  corrected once its message has been sent. `cw_macros_empty` is timed from the
-  length of the text.
+  corrected once its message has been sent, and there is no `callsign_send` or
+  `cw_mon`: Hamlib doesn't say what has been sent so far. `cw_macros_empty` is
+  timed from the length of the text.
 
 ## Tests
 
@@ -176,6 +177,13 @@ tcid adds no commands of its own.
 They use only simulated radios. The server tests need Python 3 and Hamlib's
 `rigctld`. One test listens on the network, which can make a firewall ask for
 permission, so it runs only with `TCID_TEST_NETWORK=1` set.
+
+One more test goes through every command of the TCI 2.1 specification with
+Hamlib's dummy radio. It is not part of the run above:
+
+    ctest --test-dir build -C spec -R spec --output-on-failure
+
+Its table in `tests/test_spec.py` also shows what tcid does with each command.
 
 ## License
 
