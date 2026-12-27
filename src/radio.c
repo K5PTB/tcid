@@ -28,7 +28,8 @@
 #define EVENT_LEN          256
 #define UNKEY_RETRY_MS     100
 #define UNKEY_PATIENCE_MS  500
-#define PTT_SETTLE_MS      300  /* some radios report PTT late */
+#define PTT_SETTLE_MS      2000 /* some radios report PTT late */
+#define PTT_OFF_READS      2    /* one "off" can be a slip */
 #define LOST_AFTER         3    /* link errors in a row */
 #define REOPEN_MIN_MS      1000
 #define REOPEN_MAX_MS      10000
@@ -83,6 +84,8 @@ struct radio
     bool cw_sending;
     bool ptt_answered;          /* it has said whether it is transmitting */
     int64_t keyed_at;
+    bool keyed_seen;            /* the radio has said so since then */
+    int off_reads;              /* and this often in a row that it isn't */
     int64_t unkey_retry_at;
     int64_t unkey_logged_at;
     int64_t unkey_from;         /* the first try, 0 = none going on */
@@ -784,8 +787,30 @@ static void get_ptt(struct radio *r)
         return;
     }
 
-    if (ptt == RIG_PTT_OFF && r->keyed
-            && now_ms() - r->keyed_at < PTT_SETTLE_MS)
+    if (ptt != RIG_PTT_OFF)
+    {
+        r->keyed_seen = r->keyed;
+        r->off_reads = 0;
+    }
+    else if (r->keyed && !r->keyed_seen)
+    {
+        if (now_ms() - r->keyed_at >= PTT_SETTLE_MS)
+        {
+            struct radio_event ev = { EV_RADIO_OFF, REQ_UNKEY, P_TRX, 0, true };
+
+            /* It may be on the air all the same, so not just forgotten. */
+            log_msg(LOG_ERROR, "%s: the radio was keyed but never said that it "
+                    "was transmitting; unkeying it", r->info.name);
+            pthread_mutex_lock(&r->lock);
+            r->want_unkey = true;
+            r->unkey_client = 0;
+            pthread_mutex_unlock(&r->lock);
+            post(r, &ev);
+        }
+
+        return;
+    }
+    else if (r->keyed && ++r->off_reads < PTT_OFF_READS)
     {
         return;
     }
@@ -1228,6 +1253,8 @@ static bool do_key(struct radio *r, const struct radio_req *req)
      * command may have arrived and only its answer been lost. */
     r->keyed = true;
     r->keyed_at = now_ms();
+    r->keyed_seen = false;
+    r->off_reads = 0;
 
     /* Some radios take the audio from their data input when told this way. For
      * all others Hamlib makes it a plain "on". */

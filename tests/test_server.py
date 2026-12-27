@@ -959,6 +959,9 @@ class CivRadio:
         self.hz = [14074000, 7074000]
         self.mode = [1, 1]
         self.ptt = 0
+        self.ptt_at = 0
+        self.ptt_lag = 0        # seconds it still says "receiving" once keyed
+        self.ptt_slips = 0      # how often it will say so later on
         self.levels = {1: 128, 0x0A: 128}
         self.funcs = {0x22: 0, 0x40: 0}
         self.width = 0x31
@@ -1038,8 +1041,15 @@ class CivRadio:
             return ok
         if c == 0x1C and rest[:1] == b"\x00":
             if len(rest) > 1:
+                if rest[1] and not self.ptt:
+                    self.ptt_at = time.monotonic()
                 self.ptt = rest[1]
                 return ok
+            if time.monotonic() - self.ptt_at < self.ptt_lag:
+                return body + b"\0"
+            if self.ptt and self.ptt_slips:
+                self.ptt_slips -= 1
+                return body + b"\0"
             return body + bytes([self.ptt])
         if c == 0x15 and rest in (b"\x02", b"\x11", b"\x12"):
             return body + self._bcd(60, 2)
@@ -1181,6 +1191,69 @@ class WithPlainRadio(unittest.TestCase):
         self.assertEqual(self.radio.ptt, 1)
         c.ask("trx:0,false;", "trx:0,false")
         self.assertEqual(self.radio.ptt, 0)
+
+
+class SlowToConfirm(unittest.TestCase):
+    """An IC-7100 transmitted, but went on saying that it was receiving."""
+
+    def setUp(self):
+        self.radio = CivRadio()
+        self.addCleanup(self.radio.close)
+        self.tcid = Tcid("-m", "3091", "-r", "127.0.0.1:%d" % self.radio.port,
+                         "--audio", "dummy")
+        self.addCleanup(self.tcid.stop)
+        self.c = self.tcid.client()
+
+    def transmit(self, seconds):
+        start = len(self.c.log)
+        WithSound.play(self.c)
+        self.c.ask("trx:0,true,tci;", "trx:0,true")
+        self.c.run(seconds)
+        return [x for x in self.c.log[start:] if x.startswith("trx:")]
+
+    def test_late(self):
+        self.radio.ptt_lag = 1.0
+        self.assertEqual(self.transmit(2.0), ["trx:0,true"])
+        self.assertEqual(self.radio.ptt, 1)
+        self.c.ask("trx:0,false;", "trx:0,false")
+        self.assertEqual(self.radio.ptt, 0)
+        self.tcid.wait_log("sound: sent")
+        line = [x for x in self.tcid.lines if "sound: sent" in x][0]
+        self.assertRegex(line, r"sent (1\.9|2\.\d)\d s of audio")
+
+    def test_late_and_the_client_leaves(self):
+        self.radio.ptt_lag = 1.0
+        self.transmit(0.7)
+        self.c.drop()
+        wait_for("the unkey", lambda: not self.radio.ptt, 2)
+
+    def test_one_wrong_answer(self):
+        self.transmit(0.8)
+        self.radio.ptt_slips = 1
+        start = len(self.c.log)
+        self.c.run(0.8)
+        self.assertEqual(self.radio.ptt_slips, 0)
+        self.assertNotIn("trx:0,false", self.c.log[start:])
+        self.assertEqual(self.radio.ptt, 1)
+
+    def test_never(self):
+        """Then it isn't left on the air: it may be there all the same."""
+        self.radio.ptt_lag = 60
+        self.assertEqual(self.transmit(3.0), ["trx:0,true", "trx:0,false"])
+        self.assertEqual(self.radio.ptt, 0)
+        self.tcid.wait_log("never said that it was transmitting")
+        # Nor is the transmitter still taken.
+        self.radio.ptt_lag = 0
+        other = self.tcid.client()
+        other.ask("trx:0,true;", "trx:0,true")
+        other.drop()
+        wait_for("the unkey", lambda: not self.radio.ptt, 2)
+
+    def test_operator_unkeys(self):
+        self.transmit(0.8)
+        self.radio.ptt = 0
+        self.c.wait("trx:0,false", timeout=1.5)
+        self.tcid.wait_log("sound: sent")
 
 
 class PlainRadioTuning(unittest.TestCase):
