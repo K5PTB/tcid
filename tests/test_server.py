@@ -470,6 +470,23 @@ class CommandLine(unittest.TestCase):
         with self.assertRaises(OSError):
             socket.create_connection((address, tcid.port), 1)
 
+    def test_both_addresses_of_localhost(self):
+        """WSJT-X tries only the first one, and that is often ::1."""
+        try:
+            with socket.socket(socket.AF_INET6) as s:
+                s.bind(("::1", 0))
+        except OSError:
+            self.skipTest("no IPv6")
+        tcid = Tcid("-m", "1")
+        self.addCleanup(tcid.stop)
+        a = tcid.client(host="::1")
+        b = tcid.client(host="127.0.0.1")
+        a.ask("vfo:0,0,14074000;", "vfo:0,0,14074000")
+        b.wait("vfo:0,0,14074000")
+        # A page from elsewhere is refused here too.
+        with self.assertRaises((Refused, OSError)):
+            tcid.client(host="::1", origin="https://example.com")
+
     @unittest.skipUnless(os.environ.get("TCID_TEST_NETWORK"),
                          "set TCID_TEST_NETWORK=1 to run it: a firewall may "
                          "ask whether to allow tcid")

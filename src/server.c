@@ -765,6 +765,20 @@ static bool open_network(void)
         return false;
     }
 
+    /* "localhost" is two addresses, and some programs (WSJT-X) try only the
+     * first, which is often this one. A computer may do without IPv6. */
+    if (strcasecmp(listen, "local") == 0)
+    {
+        info.iface = "::1";
+        info.vhost_name = "ipv6";
+
+        if (!lws_create_vhost(srv.context, &info))
+        {
+            log_msg(LOG_INFO, "not listening on ::1: use 127.0.0.1 instead of "
+                    "localhost if a program can't connect");
+        }
+    }
+
     log_msg(LOG_INFO, "listening on port %d (%s)", srv.cfg->port,
             strcasecmp(listen, "local") == 0 ? "this computer only" : listen);
     return true;
