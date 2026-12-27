@@ -1,0 +1,608 @@
+# test_server.py - tcid as a whole, against Hamlib's simulated radios
+#
+# usage: test_server.py TCID [RIGCTLD]
+#
+# No real radio is used. Part of the tests runs Hamlib's rigctld with its
+# dummy radio as "the radio", through a proxy that records what tcid sends and
+# can break the link.
+#
+# Part of tcid, a TCI server for radios supported by Hamlib.
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+import os
+import re
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from tciclient import Closed, Refused, TciClient  # noqa: E402
+
+TCID = None
+RIGCTLD = None
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def wait_for(what, check, timeout=5.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if check():
+            return
+        time.sleep(0.02)
+    raise AssertionError("timed out waiting for " + what)
+
+
+class Tcid:
+    """A running tcid. Its log is kept for the asserts."""
+
+    def __init__(self, *args, wait="connected"):
+        self.port = free_port()
+        self.lines = []
+        self.proc = subprocess.Popen(
+            [TCID, "-t", str(self.port)] + list(args),
+            stderr=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True)
+        self.reader = threading.Thread(target=self._read, daemon=True)
+        self.reader.start()
+        if wait:
+            self.wait_log(wait)
+            time.sleep(0.3)     # the first pass over the settings
+
+    def _read(self):
+        for line in self.proc.stderr:
+            self.lines.append(line.rstrip())
+
+    def has(self, text):
+        return any(text in line for line in self.lines)
+
+    def wait_log(self, text, timeout=5.0):
+        try:
+            wait_for(text, lambda: self.has(text), timeout)
+        except AssertionError:
+            raise AssertionError("no %r in %r" % (text, self.lines))
+
+    def client(self, **kwargs):
+        return TciClient(self.port, **kwargs)
+
+    def stop(self, sig=signal.SIGTERM):
+        if self.proc.poll() is None:
+            self.proc.send_signal(sig)
+        code = self.proc.wait(10)
+        self.reader.join(2)
+        self.proc.stderr.close()
+        return code
+
+
+class Radio:
+    """rigctld with Hamlib's dummy radio, behind a recording proxy."""
+
+    def __init__(self):
+        self.real_port = free_port()
+        self.port = free_port()
+        self.rigctld = subprocess.Popen(
+            [RIGCTLD, "-m", "1", "-T", "127.0.0.1", "-t",
+             str(self.real_port)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        wait_for("rigctld", self._up)
+        self.sent = []          # (time, command) from tcid to the radio
+        self.refuse_unkey = False
+        self.deaf = False       # commands arrive, answers get lost
+        self.cut = False
+        self.links = []
+        self.listener = socket.create_server(("127.0.0.1", self.port))
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _up(self):
+        try:
+            socket.create_connection(("127.0.0.1", self.real_port), 1).close()
+            return True
+        except OSError:
+            return False
+
+    def _accept(self):
+        while True:
+            try:
+                near, _ = self.listener.accept()
+            except OSError:
+                return
+            if self.cut:
+                near.close()
+                continue
+            far = socket.create_connection(("127.0.0.1", self.real_port))
+            self.links += [near, far]
+            threading.Thread(target=self._to_radio, args=(near, far),
+                             daemon=True).start()
+            threading.Thread(target=self._to_tcid, args=(far, near),
+                             daemon=True).start()
+
+    def _to_radio(self, near, far):
+        try:
+            for line in near.makefile("r"):
+                self.sent.append((time.monotonic(), line.strip()))
+                if self.refuse_unkey and is_unkey(line):
+                    near.sendall(b"RPRT -9\n")
+                    continue
+                far.sendall(line.encode())
+        except (OSError, ValueError):
+            pass
+        self._hang_up(near, far)
+
+    def _to_tcid(self, far, near):
+        try:
+            while True:
+                data = far.recv(65536)
+                if not data:
+                    break
+                if not self.deaf:
+                    near.sendall(data)
+        except OSError:
+            pass
+        self._hang_up(near, far)
+
+    @staticmethod
+    def _hang_up(*socks):
+        for s in socks:
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            s.close()
+
+    def unplug(self):
+        self.cut = True
+        self._hang_up(*self.links)
+        self.links = []
+
+    def plug_in(self):
+        self.cut = False
+
+    def ask(self, command):
+        """Straight to the radio: what the operator does, or a look at what
+        the radio is really doing."""
+        with socket.create_connection(("127.0.0.1", self.real_port), 5) as s:
+            s.sendall((command + "\n").encode())
+            s.settimeout(5)
+            answer = s.recv(4096).decode()
+            s.sendall(b"q\n")
+        return answer.strip()
+
+    def on_air(self):
+        return self.ask("t") != "0"
+
+    def commands(self, pattern):
+        return [c for _, c in self.sent if re.search(pattern, c)]
+
+    def close(self):
+        self.listener.close()
+        self._hang_up(*self.links)
+        self.rigctld.terminate()
+        self.rigctld.wait(5)
+
+
+def is_key(command):
+    return re.match(r"^(T|\\set_ptt)\b.*\b[123]$", command.strip()) is not None
+
+
+def is_unkey(command):
+    return re.match(r"^(T|\\set_ptt)\b.*\b0$", command.strip()) is not None
+
+
+class WithDummy(unittest.TestCase):
+    """tcid driving Hamlib's dummy radio directly."""
+
+    def setUp(self):
+        self.tcid = Tcid("-m", "1")
+        self.addCleanup(self.tcid.stop)
+
+    def test_greeting(self):
+        c = self.tcid.client()
+        names = [x.split(":")[0] for x in c.log]
+        self.assertEqual(names[0], "vfo_limits")
+        self.assertEqual(names[-2:], ["start", "ready"])
+        for command in ("trx_count:1", "device:Dummy", "receive_only:false",
+                        "protocol:ExpertSDR3,2.1", "trx:0,false",
+                        "tx_enable:0,true", "rx_nb_enable:0,false"):
+            self.assertIn(command, c.log)
+        for name in ("vfo", "modulation", "drive", "agc_mode", "volume",
+                     "split_enable", "rit_offset", "lock"):
+            self.assertIn(name, names)
+
+    def test_every_setting(self):
+        """Set, confirmed by the radio, and told to a second client."""
+        a = self.tcid.client()
+        b = self.tcid.client()
+        for command in (
+                "vfo:0,0,14074000", "vfo:0,1,14076000", "modulation:0,cw",
+                "modulation:0,usb", "rx_filter_band:0,300,2700",
+                "split_enable:0,true", "rit_enable:0,true",
+                "rit_offset:0,120", "xit_enable:0,true", "xit_offset:0,-300",
+                "lock:0,true", "drive:0,40", "agc_mode:0,fast",
+                "agc_mode:0,normal", "rx_nb_enable:0,true",
+                "rx_nr_enable:0,true", "rx_anf_enable:0,true",
+                "rx_apf_enable:0,true", "rx_nf_enable:0,true",
+                "sql_enable:0,true", "volume:-12", "rx_volume:0,0,-6",
+                "mute:true", "mon_enable:true", "mon_volume:-20",
+                "cw_macros_speed:28", "split_enable:0,false",
+                "rx_nb_enable:0,false"):
+            with self.subTest(command=command):
+                start = len(b.log)
+                a.ask(command + ";", command)
+                b.wait(command, start=start)
+                name = command.split(":")[0]
+                first = command.split(":")[1].split(",")
+                query = {"vfo": ":%s" % ",".join(first[:2]),
+                         "rx_volume": ":0,0"}.get(
+                             name, "" if len(first) == 1 else ":0")
+                a.ask(name + query + ";", command)
+
+    def test_dds_sets_the_dial(self):
+        c = self.tcid.client()
+        c.ask("dds:0,7074000;", "vfo:0,0,7074000")
+        c.wait("tx_frequency:7074000")
+
+    def test_unsupported(self):
+        c = self.tcid.client()
+        c.ask("modulation:0,usb;", "modulation:0,usb")
+        c.ask("modulation:0,digu;", "modulation:0,usb")
+        c.ask("rx_bin_enable:0,true;", "rx_bin_enable:0,false")
+        for text in ("agc_gain:0,50;", "sql_level:0,-90;", "nonsense:1;",
+                     "iq_start:0;", "vfo:3,0;", "tune_drive:0,10;"):
+            self.assertEqual(c.silent(text), [], text)
+
+    def test_tune_does_not_key(self):
+        c = self.tcid.client()
+        c.ask("tune:0,true;", "tune:0,false")
+        self.assertEqual(c.silent("tune:0,true;", about="trx"), [])
+
+    def test_key_and_unkey(self):
+        a = self.tcid.client()
+        b = self.tcid.client()
+        a.ask("trx:0,true;", "trx:0,true")
+        b.wait("trx:0,true")
+        b.ask("trx:0,true;", "trx:0,true")      # the real state, not a grant
+        a.ask("trx:0,false;", "trx:0,false")
+        b.wait("trx:0,false", start=b.log.index("trx:0,true"))
+
+    def test_second_client_is_refused(self):
+        a = self.tcid.client()
+        b = self.tcid.client()
+        a.ask("trx:0,true;", "trx:0,true")
+        b.send("trx:0,true;")
+        b.run(0.3)
+        b.drop()
+        # Had b been given the transmitter, its leaving would unkey.
+        start = len(a.log)
+        a.run(1.0)
+        self.assertNotIn("trx:0,false", a.log[start:])
+        a.ask("trx:0;", "trx:0,true")
+
+    def test_tci_audio_source_is_refused(self):
+        c = self.tcid.client()
+        c.ask("trx:0,true,tci;", "trx:0,false")
+        c.run(0.5)
+        self.assertNotIn("trx:0,true", c.log)
+
+    def test_smeter(self):
+        c = self.tcid.client()
+        c.send("rx_sensors_enable:true,100;")
+        c.run(1.5)
+        level = c.last("rx_sensors")
+        self.assertRegex(level or "", r"^rx_sensors:0,-?\d+\.\d$")
+        self.assertRegex(c.last("rx_channel_sensors"), r"^[a-z_]+:0,0,-?\d+")
+
+    def test_cw_text(self):
+        c = self.tcid.client()
+        c.ask("modulation:0,cw;cw_macros_speed:40;", "cw_macros_speed:40")
+        c.ask("cw_macros:0,E;", "cw_macros_empty:0")
+        c.send("cw_macros:0,VVV VVV VVV VVV VVV VVV;")
+        c.run(0.3)
+        c.ask("cw_macros_stop;", "cw_macros_empty:0", timeout=1.0)
+
+    def test_message_framing(self):
+        c = self.tcid.client()
+        start = len(c.log)
+        c.send_split("vfo:0,0,140", "00000;drive:0,33;")
+        c.wait("vfo:0,0,14000000", start=start)
+        c.wait("drive:0,33", start=start)
+        c.send_binary(b"\0" * 5000)
+        c.ask("digl_offset;", "digl_offset:0")
+        c.ask("x" * 3000 + ":1;digu_offset;", "digu_offset:0")
+        # No ";": nothing is done, and nothing of it is kept.
+        c.send("vfo:0,0,2100")
+        c.ask("0000;trx:0;", "trx:0,false")
+        c.run(0.4)
+        self.assertNotIn("vfo:0,0,21000000", c.log)
+
+    def test_huge_message_is_cut_off(self):
+        c = self.tcid.client()
+        with self.assertRaises((Closed, OSError)):
+            c.send("a" * 100000)
+            c.run(1)
+            c.run(1)
+        self.tcid.client().ask("trx:0;", "trx:0,false")
+
+    def test_many_clients(self):
+        clients = [self.tcid.client() for _ in range(32)]
+        with self.assertRaises((Closed, Refused, OSError)):
+            self.tcid.client()
+        clients[0].send("vfo:0,0,7123000;")
+        for c in clients:
+            c.wait("vfo:0,0,7123000")
+        clients.pop().drop()
+        wait_for("a free place", lambda: self.tcid.has("disconnected"))
+        self.tcid.client()
+
+    def test_web_pages(self):
+        port = self.tcid.port
+        for origin in ("https://example.com", "null",
+                       "http://127.0.0.1.example.com"):
+            with self.assertRaises((Refused, OSError)):
+                self.tcid.client(origin=origin)
+        with self.assertRaises((Refused, OSError)):
+            self.tcid.client(origin="http://evil.example:%d" % port,
+                             host_header="evil.example:%d" % port)
+        self.tcid.client(origin="http://127.0.0.1:%d" % port)
+
+    def test_spinning_the_dial(self):
+        """A fast knob must not build up a queue, nor lose its last step."""
+        c = self.tcid.client()
+        for i in range(500):
+            c.send("vfo:0,0,%d;" % (14000000 + i * 10))
+        c.wait("vfo:0,0,14004990", timeout=3)
+        c.run(0.5)
+        self.assertEqual(c.last("vfo"), "vfo:0,0,14004990")
+
+
+class CommandLine(unittest.TestCase):
+    def run_tcid(self, *args):
+        return subprocess.run([TCID] + list(args), capture_output=True,
+                              text=True, timeout=10)
+
+    def test_errors(self):
+        for args, text in ((["-m", "999998"], "no radio model"),
+                           ([], "no radio given"),
+                           (["-m", "abc"], "must be a number"),
+                           (["-m", "1", "-t", "0"], "must be a number"),
+                           (["-m", "1", "-C", "nonsense=1"],
+                            "does not accept"),
+                           (["-m", "1", "stray"], "unexpected argument"),
+                           (["-f", "/nonexistent"], "can't read")):
+            with self.subTest(args=args):
+                done = self.run_tcid(*args)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn(text, done.stderr)
+
+    def test_information(self):
+        self.assertIn("Dummy", self.run_tcid("-l").stdout)
+        self.assertIn("Hamlib", self.run_tcid("-V").stdout)
+        self.assertIn("50002", self.run_tcid("-h").stdout)
+
+    def test_port_in_use(self):
+        first = Tcid("-m", "1")
+        self.addCleanup(first.stop)
+        done = self.run_tcid("-m", "1", "-t", str(first.port))
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("can't listen on port %d" % first.port, done.stderr)
+
+    def test_settings_file(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".conf") as f:
+            f.write("[tcid]\nport = 1\n[radio]\nmodel = 6\npoll = 50\n")
+            f.flush()
+            tcid = Tcid("-f", f.name)   # -t overrides the port
+            self.addCleanup(tcid.stop)
+            c = tcid.client()
+            self.assertIn("device:Dummy No VFO", c.log)
+            # This one can't be asked whether it is transmitting.
+            c.ask("trx:0,true;", "trx:0,true")
+            c.ask("trx:0,false;", "trx:0,false")
+
+    def test_two_radios_are_refused(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".conf") as f:
+            f.write("[radio]\nmodel = 1\n[radio]\nmodel = 6\n")
+            f.flush()
+            done = self.run_tcid("-f", f.name)
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("supports one radio", done.stderr)
+
+    def test_listens_only_here_by_default(self):
+        tcid = Tcid("-m", "1")
+        self.addCleanup(tcid.stop)
+        self.assertTrue(tcid.has("this computer only"))
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            try:
+                s.connect(("192.0.2.1", 9))     # sends nothing
+                address = s.getsockname()[0]
+            except OSError:
+                self.skipTest("no network")
+        with self.assertRaises(OSError):
+            socket.create_connection((address, tcid.port), 1)
+        everywhere = Tcid("-m", "1", "-T", "all")
+        self.addCleanup(everywhere.stop)
+        everywhere.client(host=address)
+        one = Tcid("-m", "1", "-T", address)
+        self.addCleanup(one.stop)
+        one.client(host=address)
+        with self.assertRaises(OSError):
+            socket.create_connection(("127.0.0.1", one.port), 1)
+
+
+class WithRadio(unittest.TestCase):
+    """tcid and a separate radio, whose side of things can be seen."""
+
+    def setUp(self):
+        if not RIGCTLD:
+            self.skipTest("rigctld not found")
+        self.radio = Radio()
+        self.addCleanup(self.radio.close)
+
+    def start(self, *args):
+        tcid = Tcid("-m", "2", "-r", "127.0.0.1:%d" % self.radio.port, *args)
+        self.addCleanup(tcid.stop)
+        return tcid
+
+    def test_nothing_is_changed_by_connecting(self):
+        tcid = self.start()
+        c = tcid.client()
+        c.run(2)
+        changes = self.radio.commands(r"^([A-SU-Z]|T|\\set_)\b")
+        self.assertEqual(changes, [])
+        c.drop()
+
+    def test_operator_at_the_radio(self):
+        c = self.start().client()
+        self.radio.ask("F 21074000")
+        c.wait("vfo:0,0,21074000")
+        self.radio.ask("U NB 1")
+        c.wait("rx_nb_enable:0,true", timeout=5)
+        self.radio.ask("T 1")
+        c.wait("trx:0,true")
+        # The operator's transmission is left alone.
+        c.send("trx:0,true;")
+        c.run(0.4)
+        c.drop()
+        time.sleep(0.6)
+        self.assertTrue(self.radio.on_air())
+        self.assertEqual([x for _, x in self.radio.sent if is_key(x)], [])
+
+    def test_transmit_reaches_the_radio(self):
+        c = self.start().client()
+        c.ask("trx:0,true;", "trx:0,true")
+        self.assertTrue(self.radio.on_air())
+        c.ask("trx:0,false;", "trx:0,false")
+        self.assertFalse(self.radio.on_air())
+
+    def test_client_drops_while_transmitting(self):
+        c = self.start().client()
+        c.ask("trx:0,true;", "trx:0,true")
+        c.drop()
+        wait_for("the unkey", lambda: not self.radio.on_air(), 1.0)
+
+    def test_link_dies_while_transmitting(self):
+        """The socket stays open but nothing answers, as when Wi-Fi drops."""
+        c = self.start("-v").client()
+        c.ask("trx:0,true;", "trx:0,true")
+        # As long as the client answers, it may go on.
+        c.run(5)
+        self.assertGreaterEqual(c.pings, 3)
+        self.assertTrue(self.radio.on_air())
+        silent_from = time.monotonic()
+        wait_for("the unkey", lambda: not self.radio.on_air(), 6.0)
+        took = time.monotonic() - silent_from
+        self.assertGreater(took, 1.5)
+        self.assertLess(took, 4.5)
+
+    def test_stopping_unkeys(self):
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(signal=sig):
+                tcid = self.start()
+                c = tcid.client()
+                c.ask("trx:0,true;", "trx:0,true")
+                self.assertEqual(tcid.stop(sig), 0)
+                self.assertFalse(self.radio.on_air())
+
+    def test_stubborn_radio(self):
+        """An unkey is repeated until the radio accepts it."""
+        tcid = self.start()
+        c = tcid.client()
+        c.ask("trx:0,true;", "trx:0,true")
+        self.radio.refuse_unkey = True
+        start = len(c.log)
+        c.send("trx:0,false;")
+        c.run(1.0)
+        self.assertNotIn("trx:0,false", c.log[start:])  # no false report
+        self.assertGreater(
+            len([x for _, x in self.radio.sent if is_unkey(x)]), 3)
+        self.assertTrue(tcid.has("did not confirm the unkey"))
+        self.radio.refuse_unkey = False
+        c.wait("trx:0,false", start=start)
+        self.assertFalse(self.radio.on_air())
+
+    def test_radio_unplugged_while_transmitting(self):
+        tcid = self.start()
+        c = tcid.client()
+        c.ask("trx:0,true;", "trx:0,true")
+        self.radio.unplug()
+        c.wait("tx_enable:0,false", timeout=15)
+        self.assertTrue(self.radio.on_air())
+        mark = len(self.radio.sent)
+        lost = len(c.log)
+        self.radio.plug_in()
+        wait_for("the unkey", lambda: not self.radio.on_air(), 15)
+        c.wait("tx_enable:0,true", timeout=5, start=lost)
+        c.wait("trx:0,false", timeout=5, start=lost)
+        # The unkey went before any other change.
+        changes = [x for _, x in self.radio.sent[mark:]
+                   if re.match(r"^([A-Z]|\\set_)\b", x)]
+        self.assertTrue(is_unkey(changes[0]), changes[:3])
+
+    def test_radio_comes_back(self):
+        tcid = self.start()
+        c = tcid.client()
+        self.radio.unplug()
+        c.wait("tx_enable:0,false", timeout=15)
+        c.ask("trx:0,true;", "trx:0,false")
+        lost = len(c.log)
+        self.radio.plug_in()
+        c.wait("tx_enable:0,true", timeout=15, start=lost)
+        c.ask("vfo:0,0,18100000;", "vfo:0,0,18100000")
+
+    def test_starts_without_the_radio(self):
+        self.radio.cut = True
+        tcid = Tcid("-m", "2", "-r", "127.0.0.1:%d" % self.radio.port,
+                    wait="can't open")
+        self.addCleanup(tcid.stop)
+        c = tcid.client()
+        self.assertIn("tx_enable:0,false", c.log)
+        self.radio.plug_in()
+        c.wait("tx_enable:0,true", timeout=15)
+
+
+def all_tests(suite):
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            yield from all_tests(item)
+        else:
+            yield item.id().split(".", 1)[1]
+
+
+def run_apart(name):
+    """Most of a test is waiting, so each runs in a process of its own."""
+    done = subprocess.run([sys.executable, __file__, TCID, RIGCTLD or "-",
+                           name], capture_output=True, text=True, timeout=120)
+    return name, done.returncode, done.stderr
+
+
+def main():
+    global TCID, RIGCTLD
+    TCID = os.path.abspath(sys.argv[1])
+    if len(sys.argv) > 2 and os.path.exists(sys.argv[2]):
+        RIGCTLD = sys.argv[2]
+    if len(sys.argv) > 3:
+        unittest.main(argv=[sys.argv[0]] + sys.argv[3:])
+    names = list(all_tests(unittest.defaultTestLoader.loadTestsFromModule(
+        sys.modules["__main__"])))
+    failed = 0
+    with ThreadPoolExecutor(8) as pool:
+        for name, code, output in pool.map(run_apart, names):
+            skipped = "skipped" in output
+            print("%-6s %s" % ("FAILED" if code else
+                               "skip" if skipped else "ok", name), flush=True)
+            if code:
+                failed += 1
+                print(output)
+    print("%d tests, %d failed" % (len(names), failed))
+    sys.exit(failed != 0)
+
+
+if __name__ == "__main__":
+    main()
