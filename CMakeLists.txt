@@ -12,7 +12,7 @@ option(TCID_SANITIZE_THREAD "Build with the thread sanitizer" OFF)
 
 find_package(PkgConfig REQUIRED)
 find_package(Threads REQUIRED)
-pkg_check_modules(HAMLIB REQUIRED IMPORTED_TARGET hamlib>=4.7.2)
+pkg_check_modules(HAMLIB REQUIRED IMPORTED_TARGET hamlib>=4.6.2)
 pkg_check_modules(LWS REQUIRED IMPORTED_TARGET libwebsockets)
 # Its headers may include OpenSSL's, whose place only its CMake package knows.
 find_package(libwebsockets CONFIG QUIET)

@@ -75,6 +75,7 @@ struct radio
     vfo_t vfo;                  /* the VFO in use */
     bool keyed;                 /* tcid keyed it and hasn't confirmed an unkey */
     bool cw_sending;
+    bool ptt_answered;          /* it has said whether it is transmitting */
     int64_t keyed_at;
     int64_t unkey_retry_at;
     int64_t unkey_logged_at;
@@ -578,7 +579,11 @@ static bool read_ptt(struct radio *r, ptt_t *ptt)
 {
     int rc = rig_get_ptt(r->rig, RIG_VFO_CURR, ptt);
 
-    if (never_works(rc))
+    if (rc == RIG_OK)
+    {
+        r->ptt_answered = true;
+    }
+    else if (never_works(rc) && !r->ptt_answered)
     {
         log_msg(LOG_INFO, "%s: can't tell whether it is transmitting; tcid "
                 "relies on the commands it accepts", r->info.name);
@@ -1105,6 +1110,7 @@ static void try_open(struct radio *r)
     r->step = 0;
     r->slow = S_FIRST_SLOW;
     r->first_pass = true;
+    r->ptt_answered = false;
     r->cycle_at = now_ms();
     read_info(r);
     post(r, &found);

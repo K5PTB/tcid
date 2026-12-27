@@ -9,13 +9,22 @@ It is being written for [AetherSDR](https://github.com/aethersdr/AetherSDR).
 Other TCI programs should work too.
 
 **Status:** early. It controls one radio and carries no audio yet. It has been
-tested only with Hamlib's simulated radios, on macOS.
+tested only with Hamlib's simulated radios, on macOS and on a Raspberry Pi 5
+(Debian 13).
 
 ## Build
 
-You need CMake, Hamlib 4.7.2 or later, libwebsockets and pkg-config. On macOS:
+You need CMake, Hamlib 4.6.2 or later, libwebsockets and pkg-config. On macOS:
 
     brew install cmake pkgconf hamlib libwebsockets
+
+On Debian or Raspberry Pi OS (`libhamlib-utils` is for the tests):
+
+    sudo apt install build-essential cmake pkg-config libhamlib-dev \
+        libhamlib-utils libwebsockets-dev
+
+Then:
+
     cmake -S . -B build
     cmake --build build
 

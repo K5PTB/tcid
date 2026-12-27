@@ -90,12 +90,14 @@ class Radio:
         self.real_port = free_port()
         self.port = free_port()
         self.rigctld = subprocess.Popen(
-            [RIGCTLD, "-m", "1", "-T", "127.0.0.1", "-t",
+            # With a PTT type, so that it can say whether it is transmitting.
+            [RIGCTLD, "-m", "1", "-P", "RIG", "-T", "127.0.0.1", "-t",
              str(self.real_port)],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         wait_for("rigctld", self._up)
         self.sent = []          # (time, command) from tcid to the radio
         self.unkey_answer = None    # say this to an unkey, and ignore it
+        self.ptt_answer = None      # say this when asked about PTT
         self.delay = 0          # seconds the radio takes for a command
         self.cut = False
         self.links = []
@@ -132,6 +134,9 @@ class Radio:
                 time.sleep(self.delay)
                 if self.unkey_answer and is_unkey(line):
                     near.sendall(self.unkey_answer)
+                    continue
+                if self.ptt_answer and re.match(r"^(t|\\get_ptt)\b", line):
+                    near.sendall(self.ptt_answer)
                     continue
                 far.sendall(line.encode())
         except (OSError, ValueError):
@@ -177,7 +182,10 @@ class Radio:
         return answer.strip()
 
     def on_air(self):
-        return self.ask("t") != "0"
+        answer = self.ask("t")
+        if answer not in ("0", "1", "2", "3"):
+            raise AssertionError("the simulated radio said %r" % answer)
+        return answer != "0"
 
     def commands(self, pattern):
         return [c for _, c in self.sent if re.search(pattern, c)]
@@ -539,6 +547,22 @@ class WithRadio(unittest.TestCase):
 
     def test_radio_only_says_it_unkeyed(self):
         self.check_repeated_unkey(b"RPRT 0\n")
+
+    def test_radio_stops_saying_whether_it_transmits(self):
+        """It did before, so "not available" is no proof of an unkey."""
+        c = self.start().client()
+        c.run(0.5)
+        c.ask("trx:0,true;", "trx:0,true")
+        c.run(0.5)
+        self.radio.ptt_answer = b"RPRT -11\n"
+        self.radio.unkey_answer = b"RPRT 0\n"
+        start = len(c.log)
+        c.send("trx:0,false;")
+        c.run(1.0)
+        self.assertNotIn("trx:0,false", c.log[start:])
+        self.radio.ptt_answer = self.radio.unkey_answer = None
+        c.wait("trx:0,false", start=start)
+        self.assertFalse(self.radio.on_air())
 
     def test_unkey_overtakes_a_waiting_key(self):
         """The radio is slow, and the key is still queued when its unkey
