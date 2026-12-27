@@ -519,8 +519,17 @@ static void test_transmit(void)
     /* No channel count, as in TCI 1.8: the client's own setting. */
     n_played = 0;
     h.channels = 0;
-    audio_binary(&a, 1, b, make_audio(b, &h, 1500.0, &phase));
+    make_audio(b, &h, 1500.0, &phase);
+    audio_binary(&a, 1, b, STREAM_HEADER + 3072);
     CHECK(n_played == 1024);
+    /* Or any other number, as WSJT-X sends: it still answers in the format it
+     * was asked for. */
+    b[28] = 1;
+    audio_binary(&a, 1, b, STREAM_HEADER + 3072);
+    CHECK(n_played == 2048);
+    b[28] = b[31] = 0x7f;
+    audio_binary(&a, 1, b, STREAM_HEADER + 3072);
+    CHECK(n_played == 3072);
 
     n_out = n_played = 0;
     audio_transmit(&a, TXS_RADIO, 0, -1);

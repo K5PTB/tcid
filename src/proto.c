@@ -1131,6 +1131,11 @@ static void receiver_command(struct proto *p, unsigned client,
         if (c)
         {
             audio_rx_enable(c, r, strcmp(name, "audio_start") == 0);
+
+            /* Not in the specification, but AetherSDR's server says it back
+             * too, and WSJT-X gives up without it. */
+            add(&t, "%s:%d;", name, r);
+            send_to(p, client, &t);
         }
     }
     else if (strcmp(name, "cw_macros") == 0)

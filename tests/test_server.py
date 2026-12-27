@@ -755,6 +755,43 @@ class WithSound(unittest.TestCase):
         self.assertTrue(later)
         self.assertEqual(self.order(), ["key", "unkey"])
 
+    def test_like_wsjtx(self):
+        """What WSJT-X 3 does (TCITransceiver.cpp), with its time limits. Its
+        transmit frames are twice as long as they say, and the channel count
+        is whatever was in its memory."""
+        tcid = self.start()
+        c = tcid.client()
+        for name in ("start", "protocol:ExpertSDR3,2.1"):
+            self.assertIn(name, c.log)
+        c.send("split_enable:0,false;")
+        c.ask("audio_start:0;", "audio_start:0", timeout=0.5)
+        c.send("rx_sensors_enable:false,500;tx_sensors_enable:false,500;")
+        c.ask("vfo:0,0,14074000;", "vfo:0,0,14074000", timeout=2)
+        c.run(0.5)
+        self.assertEqual({(h.type, h.rate, h.format, h.length, len(d))
+                          for _, h, d in c.frames},
+                         {(1, 48000, 3, 2048, 8192)})
+        at = [0]
+        junk = [1, 0, 2, 0x7F3A, 0xFFFFFFFF]
+
+        def answer(h):
+            out = []
+            for i in range(h.length // 2):
+                x = 0.5 * math.sin(2 * math.pi * 1500 * (at[0] + i) / h.rate)
+                out += [x, x]
+            at[0] += h.length // 2
+            channels = junk[(at[0] // 1024) % len(junk)]
+            c.send_binary(struct.pack("<9I", 0, h.rate, h.format, 0, 0,
+                                      h.length, 2, channels, 0) + bytes(28)
+                          + struct.pack("<%df" % len(out), *out)
+                          + struct.pack("<f", 0.99) * len(out))
+        c.on_chrono = answer
+        c.ask("trx:0,true,tci;", "trx:0,true", timeout=1)
+        c.run(1.5)
+        c.ask("trx:0,false,tci;", "trx:0,false", timeout=1)
+        tcid.wait_log("peak -6.0 dB, 0 ms missing")
+        c.ask("audio_stop:0;", "audio_stop:0", timeout=0.5)
+
     def test_audio_of_others_is_ignored(self):
         tcid = self.start()
         c = tcid.client()

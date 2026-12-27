@@ -636,10 +636,13 @@ static void test_audio_commands(void)
     forget();
     say(1, "audio_start:0;audio_start:5;");
     CHECK(audio_wanted(&audio, 0) && !audio_find(&audio, 2)->rx[0].on);
+    CHECK_STR(out[1], "audio_start:0;");        /* there is no receiver 5 */
+    CHECK_STR(out[2], "");
+    forget();
     say(1, "audio_stop:0;");
     CHECK(!audio_wanted(&audio, 0));
+    CHECK_STR(out[1], "audio_stop:0;");
     say(1, "audio_start:0;");
-    CHECK_STR(out[1], "");
     proto_disconnect(&p, 1);
     CHECK(!audio_wanted(&audio, 0));
 }

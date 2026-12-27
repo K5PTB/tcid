@@ -93,6 +93,8 @@ tcid adds no commands of its own.
   device it is refused. tcid never uses the microphone instead.
 - **Receive audio** pauses while the radio transmits. Both channels carry the
   same sound: the left channel of the sound device.
+- **`audio_start` and `audio_stop`** are repeated to the client that sent them.
+  WSJT-X waits for that.
 - **`tune`** sends a 1500 Hz tone at the `tune_drive` power, then puts the
   radio's own power back. It is refused in CW, and without a sound device. It has
   no time limit. If the radio's power can't be set, there is no `tune_drive`, and

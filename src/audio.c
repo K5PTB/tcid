@@ -331,16 +331,14 @@ void audio_binary(struct audio *a, unsigned client, const unsigned char *data,
     if (a->source != TXS_CLIENT || client != a->tx_client
             || !stream_get_header(data, len, &h)
             || h.type != STREAM_TX_AUDIO || h.receiver != (uint32_t) a->tx_radio
-            || h.format >= SAMPLE_FORMATS || h.channels > 2)
+            || h.format >= SAMPLE_FORMATS)
     {
         return;
     }
 
-    if (h.channels == 0)
-    {
-        /* Not filled in by programs written for older versions of TCI. */
-        h.channels = (uint32_t) audio_find(a, client)->channels;
-    }
+    /* What it was asked for. The header isn't reliable: WSJT-X leaves whatever
+     * was in its memory there. */
+    h.channels = (uint32_t) audio_find(a, client)->channels;
 
     if ((int64_t) h.rate != a->up_rate)
     {
