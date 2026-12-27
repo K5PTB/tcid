@@ -26,6 +26,7 @@
 #include "util.h"
 
 #define PERIOD_MS       10
+#define CHUNK           480
 #define RETRY_MS        2000
 #define SILENT_MS       2000    /* a device this quiet is gone */
 #define DUMMY_HZ        1000.0
@@ -41,6 +42,8 @@ struct half
     ma_device_type type;
     ma_device device;
     bool is_open;               /* the opener thread's */
+    int rate;                   /* the device's, while it is open */
+    struct resampler convert;
     char problem[512];          /* the last one reported */
     int64_t retry_at;
 
@@ -109,16 +112,56 @@ static void alive(struct sound *s, struct half *h)
 
 static void took_in(struct sound *s, const float *in, int n, int stride)
 {
+    float low[CHUNK];
+    float high[CHUNK * RESAMPLE_FACTOR];
+
     alive(s, &s->in);
-    pipe_put(&s->pipe, in, n, stride);
+
+    if (s->in.rate == SOUND_RATE)
+    {
+        pipe_put(&s->pipe, in, n, stride);
+        return;
+    }
+
+    while (n > 0)
+    {
+        int k = n < CHUNK ? n : CHUNK;
+        int i;
+
+        for (i = 0; i < k; i++)
+        {
+            low[i] = in[i * stride];
+        }
+
+        pipe_put(&s->pipe, high, resample(&s->in.convert, low, k, high), 1);
+        in += k * stride;
+        n -= k;
+    }
 }
 
 static void put_out(struct sound *s, float *out, int n)
 {
+    float high[CHUNK * RESAMPLE_FACTOR];
+    int factor = SOUND_RATE / s->out.rate;
+    int done;
     int i;
 
     alive(s, &s->out);
-    pipe_take(&s->pipe, out, n);
+
+    if (factor == 1)
+    {
+        pipe_take(&s->pipe, out, n);
+    }
+
+    for (done = 0; factor > 1 && done < n; done += i)
+    {
+        float low[CHUNK + 1];
+
+        i = n - done < CHUNK ? n - done : CHUNK;
+        pipe_take(&s->pipe, high, i * factor);
+        resample(&s->out.convert, high, i * factor, low);
+        memcpy(out + done, low, (size_t) i * sizeof(*out));
+    }
 
     /* Both channels of a stereo device get it. Backwards, in place. */
     for (i = n - 1; i >= 0; i--)
@@ -263,6 +306,15 @@ static void find_devices(ma_context *context, ma_device_type type,
     }
 }
 
+/* Before the device starts. False if tcid can't convert this rate itself. */
+static bool set_rate(struct half *h, int rate)
+{
+    h->rate = rate;
+    return h->type == ma_device_type_capture
+           ? resample_init(&h->convert, rate, SOUND_RATE)
+           : resample_init(&h->convert, SOUND_RATE, rate);
+}
+
 static void explain(struct half *h, const char *problem)
 {
     if (strcmp(h->problem, problem) != 0)
@@ -299,7 +351,9 @@ static bool open_on(struct sound *s, struct half *h, ma_context *context,
         return false;
     }
 
-    cfg.sampleRate = SOUND_RATE;
+    /* A DAX device runs at 24 kHz. Converting that here is cleaner than leaving
+     * it to the library. A sound card is simply asked for 48 kHz. */
+    cfg.sampleRate = context->backend == ma_backend_alsa ? SOUND_RATE : 0;
     cfg.periodSizeInMilliseconds = PERIOD_MS;
     cfg.periods = 3;
     cfg.dataCallback = on_data;
@@ -319,6 +373,14 @@ static bool open_on(struct sound *s, struct half *h, ma_context *context,
     h->heard_at = now_ms();
     pthread_mutex_unlock(&s->lock);
     rc = ma_device_init(context, &cfg, &h->device);
+
+    if (rc == MA_SUCCESS && !set_rate(h, (int) h->device.sampleRate))
+    {
+        ma_device_uninit(&h->device);
+        cfg.sampleRate = SOUND_RATE;
+        set_rate(h, SOUND_RATE);
+        rc = ma_device_init(context, &cfg, &h->device);
+    }
 
     if (rc == MA_SUCCESS)
     {
@@ -351,6 +413,8 @@ static void try_half(struct sound *s, struct half *h)
 
     if (h->is_dummy)
     {
+        set_rate(h, strcasecmp(h->name, SOUND_DUMMY) == 0 ? SOUND_RATE
+                 : SOUND_RATE / 2);
         h->is_open = true;
         log_msg(LOG_INFO, "sound: ready to %s a simulated device", h->what);
     }
@@ -430,20 +494,24 @@ static void look_after(struct sound *s, struct half *h)
     }
 }
 
-static void run_dummies(struct sound *s, int n)
+/* `ms` of whatever the simulated devices do. */
+static void run_dummies(struct sound *s, int ms)
 {
     float buf[2 * SOUND_RATE / 10];
+    int n;
     int i;
 
-    n = n > SOUND_RATE / 10 ? SOUND_RATE / 10 : n;
+    ms = ms > 100 ? 100 : ms;
 
     if (s->in.is_dummy && s->in.is_open)
     {
+        n = ms * (s->in.rate / 1000);
+
         for (i = 0; i < n; i++)
         {
             buf[i] = (float)(DUMMY_LEVEL * sin(s->dummy_phase));
             s->dummy_phase = fmod(s->dummy_phase
-                                  + TWO_PI * DUMMY_HZ / SOUND_RATE, TWO_PI);
+                                  + TWO_PI * DUMMY_HZ / s->in.rate, TWO_PI);
         }
 
         took_in(s, buf, n, 1);
@@ -451,7 +519,7 @@ static void run_dummies(struct sound *s, int n)
 
     if (s->out.is_dummy && s->out.is_open)
     {
-        put_out(s, buf, n);
+        put_out(s, buf, ms * (s->out.rate / 1000));
     }
 }
 
@@ -471,7 +539,7 @@ static void *sound_thread(void *arg)
         look_after(s, &s->in);
         look_after(s, &s->out);
         now = now_ms();
-        run_dummies(s, (int)(now - before) * (SOUND_RATE / 1000));
+        run_dummies(s, (int)(now - before));
         before = now;
         nanosleep(&pause, NULL);
         pthread_mutex_lock(&s->lock);
@@ -491,7 +559,9 @@ static void set_up(struct half *h, const char *what, const char *name,
     h->what = what;
     h->type = type;
     snprintf(h->name, sizeof(h->name), "%s", name);
-    h->is_dummy = strcasecmp(name, SOUND_DUMMY) == 0;
+    h->is_dummy = strcasecmp(name, SOUND_DUMMY) == 0
+                  || strcasecmp(name, SOUND_DUMMY_24) == 0;
+    h->rate = SOUND_RATE;
 }
 
 struct sound *sound_create(const char *in, const char *out,
@@ -548,6 +618,25 @@ bool sound_can_send(struct sound *s)
          && now_ms() - s->out.heard_at < SILENT_MS / 2;
     pthread_mutex_unlock(&s->lock);
     return ok;
+}
+
+bool sound_is_dax(const char *name)
+{
+    static const char *const signs[] =
+    {
+        "dax", "aethersdr", "commonradioaudio",
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(signs) / sizeof(signs[0]); i++)
+    {
+        if (sound_match(signs[i], &name, 1) == 0)
+        {
+            return true;
+        }
+    }
+
+    return false;
 }
 
 struct pipe *sound_pipe(struct sound *s)

@@ -37,6 +37,9 @@ struct pipe
     float rx[PIPE_RX_MAX];
     int rx_at;
     int rx_len;
+    int judged;                 /* samples in this second */
+    int clipped;                /* of them as loud as can be */
+    int64_t warned_at;          /* 0 = never */
 
     enum pipe_mode mode;
     float tx[PIPE_TX_MAX];

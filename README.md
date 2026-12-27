@@ -61,7 +61,10 @@ Name the radio's sound device, or enough of the name to tell it apart:
 - On macOS, the system asks once whether the terminal program may use the
   microphone. That covers every sound input. If it is refused, tcid receives
   silence.
-- Levels are set in the system's sound settings (on Linux, `alsamixer`).
+- Levels are set in the system's sound settings (on Linux, `alsamixer`). tcid warns
+  when the audio from the radio is so loud that it is distorted: lower the input
+  level, and turn the card's automatic gain off. If transmitting gives little or
+  no power, raise the output level.
 - `--audio dummy` is a simulated device: a 1000 Hz tone comes in.
 
 ### FlexRadio
@@ -82,6 +85,25 @@ it there. No DAX program or DAX sound device is needed.
   `--audio radio`. Hamlib's driver reports only what it last asked for.
 - Hamlib's driver can't set the power, so `tune` goes out at the power set on the
   radio, not at its tune power.
+
+### SmartSDR or AetherSDR, through CAT and DAX
+
+When tcid can't reach the radio itself, as over SmartLink, it can go through the
+program that does: control through its CAT port, audio through its DAX devices.
+tcid has to run on the same computer, for the DAX devices.
+
+    build/tcid -m 2036 -r 127.0.0.1:5001 \
+        --audio-in "AetherSDR DAX 1" --audio-out "AetherSDR TX"
+
+- Model 2036 is SmartSDR CAT. Use the port of the slice you want, and the DAX
+  channel set on that slice. AetherSDR calls this kind of port "Flex".
+- With a DAX device, a program's audio is transmitted **only in data modes** (DIGU,
+  DIGL, RTTY...). In a voice mode the microphone would be on the air. If your
+  program sends DAX audio in every mode, `--tx-modes any` lifts that.
+- In SmartSDR, turn on DAX for transmit yourself. tcid can't see that button.
+- There is no S-meter: Hamlib's driver doesn't have it.
+- This has been tried only with a simulated CAT port and, reading only, with
+  AetherSDR's.
 
 ### Radios with a sound card
 

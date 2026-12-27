@@ -156,6 +156,13 @@ void map_mode_list(rmode_t modes, char *out, size_t size)
     }
 }
 
+bool map_mode_is_data(rmode_t mode)
+{
+    return (mode & (RIG_MODE_PKTUSB | RIG_MODE_PKTLSB | RIG_MODE_PKTFM
+                    | RIG_MODE_PKTFMN | RIG_MODE_PKTAM | RIG_MODE_RTTY
+                    | RIG_MODE_RTTYR)) != 0;
+}
+
 bool map_mode_is_cw(rmode_t mode)
 {
     return (mode & (RIG_MODE_CW | RIG_MODE_CWR | RIG_MODE_CWN)) != 0;

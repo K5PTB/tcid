@@ -79,7 +79,8 @@ static void setup(int n_radios)
         struct fake *f = &radio[i];
         struct proto_radio pr =
         {
-            &f->info, &f->state, on_submit, f, with_sound ? is_ready : NULL, f
+            &f->info, &f->state, on_submit, f, with_sound ? is_ready : NULL, f,
+            false
         };
 
         memset(f, 0, sizeof(*f));
@@ -704,6 +705,35 @@ static void test_transmit_audio(void)
     CHECK(radio[0].n == 0);
 }
 
+static void test_data_modes_only(void)
+{
+    with_sound = true;
+    setup(1);
+    p.radio[0].data_only = true;
+    say(1, "trx:0,true,tci;tune:0,true;");      /* it is in USB */
+    CHECK(radio[0].n == 0);
+    CHECK_STR(out[1], "trx:0,false;tune:0,false;");
+    say(1, "trx:0,true;");      /* the microphone is what this asks for */
+    CHECK(radio[0].n == 1);
+    carry_out(0, true);
+    later(30);
+    CHECK(radio[0].n == 0);
+    say(1, "trx:0,false;");
+    carry_out(0, true);
+
+    rstate_set(&radio[0].state, P_MODE, (int64_t) RIG_MODE_PKTUSB, 0);
+    say(1, "trx:0,true,tci;");
+    CHECK(radio[0].n == 1);
+    carry_out(0, true);
+    later(30);
+    CHECK(radio[0].n == 0);
+    /* The operator changes to a voice mode on the air. */
+    rstate_set(&radio[0].state, P_MODE, (int64_t) RIG_MODE_USB, 0);
+    later(30);
+    CHECK(radio[0].n == 1 && radio[0].req[0].kind == REQ_UNKEY);
+    with_sound = false;
+}
+
 static void test_tune(void)
 {
     with_sound = false;
@@ -811,6 +841,7 @@ int main(void)
     test_receiver_numbers();
     test_audio_commands();
     test_transmit_audio();
+    test_data_modes_only();
     test_tune();
     return DONE();
 }

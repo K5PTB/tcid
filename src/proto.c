@@ -548,9 +548,25 @@ static void unkey(struct proto *p, int r, unsigned client)
     request(p, r, REQ_UNKEY, client);
 }
 
+/* In a voice mode, whatever is behind a DAX device transmits its microphone. */
+static bool mode_fits(const struct proto *p, int r)
+{
+    struct pval mode = rstate_get(p->radio[r].state, P_MODE);
+
+    return !p->radio[r].data_only
+           || (mode.known && map_mode_is_data((rmode_t) mode.a));
+}
+
 static bool sound_ready(const struct proto *p, int r)
 {
     const struct proto_radio *radio = &p->radio[r];
+
+    if (!mode_fits(p, r))
+    {
+        log_msg(LOG_INFO, "not in a data mode: the microphone could be on the "
+                "air instead of the program's audio (see tx_modes)");
+        return false;
+    }
 
     return radio->sound_ready && radio->sound_ready(radio->sound);
 }
@@ -1436,7 +1452,7 @@ void proto_tick(struct proto *p, int64_t now)
             && p->tx.kind != TX_CW && p->source != TXS_RADIO
             && !sound_ready(p, p->tx.radio))
     {
-        log_msg(LOG_ERROR, "the sound device stopped while transmitting: "
+        log_msg(LOG_ERROR, "the program's audio can't go out any more: "
                 "unkeying");
         unkey(p, p->tx.radio, 0);
     }

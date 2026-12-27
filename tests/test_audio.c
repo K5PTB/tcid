@@ -549,6 +549,56 @@ static void test_transmit(void)
     CHECK(out[0].h.count == 0);
 }
 
+static int warnings;
+
+static void on_news(void *arg)
+{
+    (void) arg;
+}
+
+/* A second of a tone this loud. */
+static void loud(struct pipe *pipe, double level)
+{
+    float x[480];
+    int64_t before = pipe->warned_at;
+    int i;
+    int k;
+
+    for (k = 0; k < 100; k++)
+    {
+        for (i = 0; i < 480; i++)
+        {
+            double v = level * sin(TWO_PI * 1000.0 * i / SOUND_RATE);
+
+            x[i] = (float)(v > 1.0 ? 1.0 : v < -1.0 ? -1.0 : v);
+        }
+
+        pipe_put(pipe, x, 480, 1);
+    }
+
+    warnings += pipe->warned_at != before;
+}
+
+static void test_too_loud(void)
+{
+    static struct pipe pipe;
+
+    pipe_init(&pipe, on_news, NULL);
+    loud(&pipe, 2.0);
+    CHECK(warnings == 0);       /* nobody is listening */
+    pipe_listen(&pipe, true);
+    loud(&pipe, 0.95);
+    CHECK(warnings == 0);
+    loud(&pipe, 1.4);
+    CHECK(warnings == 1);
+    loud(&pipe, 1.4);
+    CHECK(warnings == 1);       /* once is enough for a while */
+    pipe.warned_at -= 61000;
+    loud(&pipe, 1.4);
+    CHECK(warnings == 2);
+    pipe_destroy(&pipe);
+}
+
 static void test_names(void)
 {
     static const char *const names[] =
@@ -564,6 +614,9 @@ static void test_names(void)
     CHECK(sound_match("X6200", names, 4) == -1);
     CHECK(sound_match("", names, 4) == -1);
     CHECK(sound_match("dax", names, 0) == -1);
+    CHECK(sound_is_dax("AetherSDR TX") && sound_is_dax("DAX Audio TX (FlexRa"));
+    CHECK(sound_is_dax("CommonRadioAudio In 1"));
+    CHECK(!sound_is_dax("USB Audio CODEC") && !sound_is_dax("dummy"));
 }
 
 int main(void)
@@ -575,6 +628,7 @@ int main(void)
     test_receive();
     test_shrinking_packets();
     test_transmit();
+    test_too_loud();
     test_names();
     return DONE();
 }

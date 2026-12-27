@@ -133,6 +133,26 @@ bool config_set(struct config *c, struct radio_config *r, const char *key,
                     errlen);
     }
 
+    if (strcasecmp(key, "tx_modes") == 0)
+    {
+        if (strcasecmp(value, "data") == 0)
+        {
+            r->tx_modes = TX_MODES_DATA;
+        }
+        else if (strcasecmp(value, "any") == 0)
+        {
+            r->tx_modes = TX_MODES_ANY;
+        }
+        else
+        {
+            snprintf(err, errlen, "tx_modes must be data or any, not \"%s\"",
+                     value);
+            return false;
+        }
+
+        return true;
+    }
+
     if (strcasecmp(key, "poll") == 0)
     {
         return number(key, value, 20, 10000, &r->poll_ms, err, errlen);

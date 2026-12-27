@@ -16,6 +16,13 @@
 #define MAX_RADIOS_NOW   1
 #define MAX_CONF         16
 
+enum tx_modes
+{
+    TX_MODES_AUTO,              /* data modes only, if it looks like DAX */
+    TX_MODES_DATA,
+    TX_MODES_ANY
+};
+
 struct radio_config
 {
     int model;                  /* Hamlib model number, 0 = not set */
@@ -24,6 +31,7 @@ struct radio_config
     int poll_ms;
     char audio_in[256];         /* sound devices, "" = none */
     char audio_out[256];
+    enum tx_modes tx_modes;     /* in which a program's audio may go out */
     int n_conf;                 /* other Hamlib settings, "name=value" */
     char conf[MAX_CONF][128];
 };

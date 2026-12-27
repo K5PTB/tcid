@@ -43,6 +43,7 @@
 #define REQS_PER_POLL      5
 #define DIAL_MS            1500 /* how long a dial counts as moving */
 #define POWER_NEAR         0.03f    /* radios round their power setting */
+#define MODEL_SMARTSDR_CAT 2036 /* RIG_MODEL_F6K */
 #define REFUSALS           3    /* before a setting is taken as missing */
 
 enum step
@@ -172,6 +173,31 @@ static void read_level(struct radio *r, enum param p, setting_t level)
 }
 
 /* What the radio can do. Some drivers only find out while connecting. */
+/* In many of its Kenwood drivers Hamlib (4.6 and 4.7) finds the range of the
+ * power setting by changing it to 0, to 255 and to 0 again, and leaves it
+ * there: reading the power turns it off. These have been seen not to. */
+static bool power_is_safe_to_read(int model)
+{
+    static const int safe[] =
+    {
+        2004, 2010, 2016,       /* TS-570D, TS-870S, TS-570S */
+        2028, 2031, 2037, 2041, /* TS-480, TS-590S, TS-590SG, TS-890S */
+        2036, 2048, 2054,       /* SmartSDR CAT, PowerSDR, Thetis */
+        2040, 2050,             /* PiHPSDR, TX-500 */
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(safe) / sizeof(safe[0]); i++)
+    {
+        if (safe[i] == model)
+        {
+            return true;
+        }
+    }
+
+    return RIG_BACKEND_NUM(model) != RIG_KENWOOD;
+}
+
 static void read_info(struct radio *r)
 {
     const struct rig_caps *caps = r->rig->caps;
@@ -227,6 +253,8 @@ static void read_info(struct radio *r)
     read_func(r, P_MUTE, RIG_FUNC_MUTE);
     read_func(r, P_MON, RIG_FUNC_MON);
     read_level(r, P_DRIVE, RIG_LEVEL_RFPOWER);
+    info->can_get[P_DRIVE] = info->can_get[P_DRIVE]
+                             && power_is_safe_to_read(r->cfg.model);
     read_level(r, P_AGC, RIG_LEVEL_AGC);
     read_level(r, P_AF, RIG_LEVEL_AF);
     read_level(r, P_MON_LEVEL, RIG_LEVEL_MONITOR_GAIN);
@@ -456,6 +484,13 @@ static bool worked(struct radio *r, int rc, const char *what)
 
 /* As worked(), for reading `p`. A driver covers a family of radios, and may
  * list settings this one refuses every time. Those are not asked again. */
+static void only_vfo_a(struct radio *r)
+{
+    r->info.channels = 1;
+    r->info.can_get[P_FREQ_B] = r->info.can_set[P_FREQ_B] = false;
+    r->info.can_set[P_SPLIT] = false;
+}
+
 static bool got(struct radio *r, enum param p, int rc, const char *what)
 {
     struct radio_event found = { EV_INFO, REQ_SET, P_FREQ, 0, true };
@@ -469,6 +504,13 @@ static bool got(struct radio *r, enum param p, int rc, const char *what)
     {
         log_msg(LOG_DEBUG, "%s: has no %s", r->info.name, what);
         r->info.can_get[p] = false;
+
+        if (p == P_FREQ_B)
+        {
+            /* A port that controls one VFO, whatever the driver says. */
+            only_vfo_a(r);
+        }
+
         pthread_mutex_lock(&r->lock);
         r->shared_info = r->info;
         pthread_mutex_unlock(&r->lock);
@@ -637,7 +679,7 @@ static void get_freq(struct radio *r, enum param p)
     vfo_t vfo = p == P_FREQ ? RIG_VFO_CURR : other_vfo(r->vfo);
 
     if (r->info.can_get[p]
-            && worked(r, rig_get_freq(r->rig, vfo, &hz), "get_freq") && hz > 0)
+            && got(r, p, rig_get_freq(r->rig, vfo, &hz), "get_freq") && hz > 0)
     {
         rstate_set(&r->state, p, llround(hz), 0);
     }
@@ -1291,13 +1333,21 @@ RIG *radio_make_rig(const struct radio_config *cfg, char *err, size_t errlen)
 
     snprintf(speed, sizeof(speed), "%d", cfg->speed);
 
-    for (i = -3; i < cfg->n_conf; i++)
+    for (i = -4; i < cfg->n_conf; i++)
     {
         char name[128];
         const char *value;
         hamlib_token_t token;
 
-        if (i == -3)
+        if (i == -4)
+        {
+            /* The SmartSDR CAT driver asks 13 times, 0.7 s apart, when a port
+             * says no, and nothing else gets through, not even an unkey.
+             * tcid asks again by itself. */
+            snprintf(name, sizeof(name), "retry");
+            value = cfg->model == MODEL_SMARTSDR_CAT ? "1" : "";
+        }
+        else if (i == -3)
         {
             /* tcid does its own polling. */
             snprintf(name, sizeof(name), "poll_interval");
@@ -1333,7 +1383,7 @@ RIG *radio_make_rig(const struct radio_config *cfg, char *err, size_t errlen)
         if (token == RIG_CONF_END
                 || rig_set_conf(rig, token, value) != RIG_OK)
         {
-            if (i == -3)
+            if (i <= -3)
             {
                 continue;
             }
@@ -1409,6 +1459,29 @@ static bool renew_handle(struct radio *r)
     return false;
 }
 
+/* A SmartSDR CAT port can be set up for one slice. Asking the driver for the
+ * other VFO then takes it a second and a half each time, and it calls that a
+ * lost connection. */
+static void look_for_vfo_b(struct radio *r)
+{
+    unsigned char answer[64] = "";
+    unsigned char end = ';';
+
+    if (r->cfg.model != MODEL_SMARTSDR_CAT
+            || rig_send_raw(r->rig, (const unsigned char *) "FB;", 3, answer,
+                            sizeof(answer) - 1, &end) < 0
+            || answer[0] != '?')
+    {
+        return;
+    }
+
+    log_msg(LOG_INFO, "%s: this CAT port has no VFO B", r->info.name);
+    only_vfo_a(r);
+    pthread_mutex_lock(&r->lock);
+    r->shared_info = r->info;
+    pthread_mutex_unlock(&r->lock);
+}
+
 static void try_open(struct radio *r)
 {
     struct radio_event found = { EV_INFO, REQ_SET, P_FREQ, 0, true };
@@ -1461,6 +1534,7 @@ static void try_open(struct radio *r)
     r->filter_works = r->filter_fixed = 0;
     r->cycle_at = now_ms();
     read_info(r);
+    look_for_vfo_b(r);
     post(r, &found);
     get_vfo(r);
     rstate_set(&r->state, P_TX_ENABLE, r->info.can_tx, 0);

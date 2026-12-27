@@ -673,6 +673,15 @@ static bool open_audio(int i, struct proto_radio *pr)
         {
             pr->sound_ready = sound_ready;
             pr->sound = srv.sound[i];
+            pr->data_only = cfg->tx_modes == TX_MODES_DATA
+                            || (cfg->tx_modes == TX_MODES_AUTO
+                                && sound_is_dax(cfg->audio_out));
+
+            if (pr->data_only)
+            {
+                log_msg(LOG_INFO, "sound: a program's audio is transmitted "
+                        "only in data modes (see tx_modes)");
+            }
         }
     }
     else

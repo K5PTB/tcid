@@ -31,6 +31,11 @@ model = 1
 #audio_in = AetherSDR DAX 1
 #audio_out = AetherSDR TX
 
+# When a program's audio may be transmitted: "data" (data modes only) or "any".
+# If this isn't set, it is "data" for DAX devices, which send the microphone in
+# voice modes, and "any" for all others.
+#tx_modes = data
+
 # How often to ask the radio for its frequency, mode and meters, in
 # milliseconds.
 #poll = 200

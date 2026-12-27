@@ -11,6 +11,9 @@
 
 #include "util.h"
 
+#define CLIP_LEVEL      0.985f
+#define CLIP_COUNT      (SOUND_RATE / 1000)     /* in a second */
+#define CLIP_AGAIN_MS   60000
 #define TX_LATE_MAX     (SOUND_RATE * 6 / 10)   /* what a late start may add */
 #define TONE_HZ         1500.0  /* as AetherSDR's tune tone */
 #define TONE_LEVEL      0.5
@@ -32,8 +35,35 @@ void pipe_destroy(struct pipe *p)
 
 /* ---- the carrier's side ---- */
 
+/* With the lock held. True once in a while if the audio is distorted. */
+static bool clips(struct pipe *p, float x)
+{
+    int64_t now;
+    bool much;
+
+    p->clipped += fabsf(x) >= CLIP_LEVEL;
+
+    if (++p->judged < SOUND_RATE)
+    {
+        return false;
+    }
+
+    much = p->clipped > CLIP_COUNT;
+    p->judged = p->clipped = 0;
+    now = now_ms();
+
+    if (!much || (p->warned_at && now - p->warned_at < CLIP_AGAIN_MS))
+    {
+        return false;
+    }
+
+    p->warned_at = now;
+    return true;
+}
+
 void pipe_put(struct pipe *p, const float *in, int n, int stride)
 {
+    bool warn = false;
     bool tell;
     int i;
 
@@ -42,6 +72,7 @@ void pipe_put(struct pipe *p, const float *in, int n, int stride)
     for (i = 0; p->listening && i < n; i++)
     {
         p->rx[(p->rx_at + p->rx_len) % PIPE_RX_MAX] = in[i * stride];
+        warn |= clips(p, in[i * stride]);
 
         if (p->rx_len < PIPE_RX_MAX)
         {
@@ -55,6 +86,13 @@ void pipe_put(struct pipe *p, const float *in, int n, int stride)
 
     tell = p->listening;
     pthread_mutex_unlock(&p->lock);
+
+    if (warn)
+    {
+        log_msg(LOG_ERROR, "sound: the audio from the radio is too loud and "
+                "distorted. Turn down the sound device's input level, and its "
+                "automatic gain off");
+    }
 
     if (tell)
     {

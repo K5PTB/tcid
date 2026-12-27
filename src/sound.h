@@ -15,8 +15,9 @@
 #include "pipe.h"
 
 /* The simulated device: a 1000 Hz tone comes in, and what goes out is only
- * measured. */
+ * measured. The second one runs at 24 kHz, like a DAX device. */
 #define SOUND_DUMMY "dummy"
+#define SOUND_DUMMY_24 "dummy24"
 
 struct sound;
 
@@ -30,6 +31,9 @@ void sound_destroy(struct sound *s);
 
 /* Is the output working right now? */
 bool sound_can_send(struct sound *s);
+/* Does this name belong to a DAX device, of SmartSDR or AetherSDR? */
+bool sound_is_dax(const char *name);
+
 /* The samples to and from it. */
 struct pipe *sound_pipe(struct sound *s);
 

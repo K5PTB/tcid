@@ -33,6 +33,7 @@ rmode_t map_mode_find(const char *name, rmode_t modes);
 void map_mode_list(rmode_t modes, char *out, size_t size);
 
 bool map_mode_is_cw(rmode_t mode);
+bool map_mode_is_data(rmode_t mode);
 
 /* Hamlib reports only a filter width, so the edges follow from the mode. */
 void map_filter_edges(rmode_t mode, int width, int *low, int *high);

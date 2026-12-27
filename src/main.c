@@ -40,7 +40,8 @@ enum
     OPT_AUDIO = 256,
     OPT_AUDIO_IN,
     OPT_AUDIO_OUT,
-    OPT_LIST_AUDIO
+    OPT_LIST_AUDIO,
+    OPT_TX_MODES
 };
 
 #define LETTERS "f:m:r:s:c:p:P:d:D:C:T:t:LlvVh"
@@ -62,6 +63,7 @@ static const struct option options[] =
     { "audio-in",     required_argument, NULL, OPT_AUDIO_IN },
     { "audio-out",    required_argument, NULL, OPT_AUDIO_OUT },
     { "list-audio",   no_argument,       NULL, OPT_LIST_AUDIO },
+    { "tx-modes",     required_argument, NULL, OPT_TX_MODES },
     { "listen-addr",  required_argument, NULL, 'T' },
     { "port",         required_argument, NULL, 't' },
     { "list",         no_argument,       NULL, 'l' },
@@ -91,6 +93,8 @@ static void usage(void)
            "      --audio-in NAME      only the one to receive from\n"
            "      --audio-out NAME     only the one to transmit to\n"
            "      --list-audio         list the sound devices\n"
+           "      --tx-modes WHICH     \"data\" or \"any\": when a program's "
+           "audio may go out\n"
            "  -T, --listen-addr ADDR   \"local\" (default), \"all\", or one "
            "address\n"
            "  -t, --port NUMBER        TCP port (default 50002)\n"
@@ -220,6 +224,10 @@ int main(int argc, char *argv[])
 
         case OPT_AUDIO_OUT:
             key = "audio_out";
+            break;
+
+        case OPT_TX_MODES:
+            key = "tx_modes";
             break;
 
         case OPT_LIST_AUDIO:

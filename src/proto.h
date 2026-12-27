@@ -32,6 +32,7 @@ struct proto_radio
     /* Can audio be sent to its transmitter now? NULL if never. */
     bool (*sound_ready)(void *sound);
     void *sound;
+    bool data_only;             /* it takes that audio in data modes only */
 };
 
 struct proto_client

@@ -1599,6 +1599,206 @@ class FlexAudio(unittest.TestCase):
         self.assertIn("only for a FlexRadio", done.stderr)
 
 
+class SmartCat:
+    """A SmartSDR CAT port, answering as AetherSDR's does."""
+
+    def __init__(self, vfo_b=False):
+        self.hz = {"FA": 14074000, "FB": 14076000 if vfo_b else None}
+        self.mode = "9"         # DIGU
+        self.power = 40
+        self.width = 1
+        self.xmit = 0
+        self.sent = []
+        self.lock = threading.Lock()
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.port = self.listener.getsockname()[1]
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        while True:
+            try:
+                sock, _ = self.listener.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._serve, args=(sock,),
+                             daemon=True).start()
+
+    def _serve(self, sock):
+        buf = b""
+        with sock:
+            while True:
+                try:
+                    data = sock.recv(4096)
+                    if not data:
+                        return
+                    buf += data
+                    while b";" in buf:
+                        command, buf = buf.split(b";", 1)
+                        with self.lock:
+                            answer = self._answer(command.decode().strip())
+                        if answer:
+                            sock.sendall(answer.encode())
+                except OSError:
+                    return
+
+    def _answer(self, c):
+        self.sent.append((time.monotonic(), c))
+        name = c[:4] if c.startswith("ZZ") else c[:2]
+        arg = c[len(name):]
+        if name in self.hz:
+            if self.hz[name] is None:
+                return "?;"
+            if arg:
+                self.hz[name] = int(arg)
+                return None
+            return "%s%011d;" % (name, self.hz[name])
+        if name == "MD":
+            if arg:
+                self.mode = arg
+                return None
+            return "MD%s;" % self.mode
+        if name == "ZZPC":
+            if arg:
+                self.power = int(arg)
+                return None
+            return "ZZPC%03d;" % self.power
+        if name in ("ZZFI", "ZZFJ"):
+            if arg:
+                self.width = int(arg)
+                return None
+            return "%s%02d;" % (name, self.width)
+        if name == "TX":
+            self.xmit = 1
+            return None
+        if name == "RX":
+            self.xmit = 0
+            return None
+        if name == "ZZTX":
+            if not arg:
+                return "ZZTX%d;" % self.xmit
+            self.xmit = int(arg)
+            return None
+        fixed = {"ID": "ID905;", "KS": "KS030;", "AI": "AI0;",
+                 "IF": "IF%011d00010+000000000%d%s0000000;"
+                       % (self.hz["FA"], self.xmit, self.mode)}
+        if arg:
+            return None if name == "AI" else "?;"
+        return fixed.get(name, "?;")
+
+    def count(self, pattern):
+        return len([c for _, c in self.sent if re.search(pattern, c)])
+
+    def close(self):
+        self.listener.close()
+
+
+class WithSmartCat(unittest.TestCase):
+    """Control through a SmartSDR CAT port, audio through DAX devices."""
+
+    def start(self, *args, audio="dummy24", **kwargs):
+        self.radio = SmartCat(**kwargs)
+        self.addCleanup(self.radio.close)
+        self.tcid = Tcid("-m", "2036", "-r", "127.0.0.1:%d" % self.radio.port,
+                         "--audio", audio, "--tx-modes", "data", *args)
+        self.addCleanup(self.tcid.stop)
+        return self.tcid.client()
+
+    def test_one_vfo(self):
+        """Hamlib would ask for the other one for nine seconds, with
+        everything else waiting."""
+        c = self.start()
+        for wanted in (True, False) * 3:
+            word = str(wanted).lower()
+            began = time.monotonic()
+            c.ask("trx:0,%s;" % word, "trx:0," + word)
+            self.assertLess(time.monotonic() - began, 0.6)
+            self.assertEqual(self.radio.xmit, wanted)
+        c.run(2)
+        asked = self.radio.count("^FB$")
+        dial = self.radio.count("^FA$")
+        c.run(2)
+        self.assertEqual((asked, self.radio.count("^FB$")), (1, 1))
+        self.assertGreater(self.radio.count("^FA$") - dial, 6)
+        self.assertEqual(c.last("channels_count"), "channels_count:1")
+
+    def test_connecting_changes_nothing(self):
+        c = self.start()
+        c.run(2)
+        self.assertEqual([x for _, x in self.radio.sent
+                          if len(x) > (4 if x.startswith("ZZ") else 2)
+                          and x != "AI0"], [])
+        for command in ("modulation:0,digu", "drive:0,40",
+                        "vfo:0,0,14074000"):
+            self.assertIn(command, c.log)
+
+    def test_settings(self):
+        c = self.start(vfo_b=True)
+        c.ask("vfo:0,0,14080000;", "vfo:0,0,14080000")
+        c.ask("vfo:0,1,14090000;", "vfo:0,1,14090000")
+        c.ask("modulation:0,lsb;", "modulation:0,lsb")
+        c.ask("drive:0,25;", "drive:0,25")
+        self.assertEqual(self.radio.hz, {"FA": 14080000, "FB": 14090000})
+        self.assertEqual((self.radio.mode, self.radio.power), ("1", 25))
+        self.radio.hz["FA"] = 14081000          # the operator
+        c.wait("vfo:0,0,14081000")
+
+    def test_audio(self):
+        c = self.start()
+        c.ask("audio_samplerate:12000;audio_stream_channels:1;",
+              "audio_stream_channels:1")
+        c.ask("audio_start:0;", "audio_start:0")
+        c.run(1.2)
+        x = [v for _, _, d in c.frames[1:]
+             for v in struct.unpack("<%df" % (len(d) // 4), d)][:9600]
+        self.assertAlmostEqual(tone_level(x, 1000, 12000), 0.1, delta=0.001)
+        rest = [v - 0 for v in x]
+        power = 2 * sum(v * v for v in rest) / len(rest)
+        self.assertAlmostEqual(math.sqrt(power), 0.1, delta=0.001)
+        WithSound.play(c)
+        c.ask("trx:0,true,tci;", "trx:0,true")
+        c.run(1.0)
+        c.ask("trx:0,false;", "trx:0,false")
+        self.assertEqual(self.radio.xmit, 0)
+        self.tcid.wait_log("peak -6.0 dB, 0 ms missing")
+
+    def test_tune(self):
+        c = self.start()
+        c.ask("tune_drive:0,5;", "tune_drive:0,5")
+        c.ask("tune:0,true;", "tune:0,true")
+        self.assertEqual((self.radio.power, self.radio.xmit), (5, 1))
+        c.run(0.5)
+        c.ask("tune:0,false;", "tune:0,false")
+        self.assertEqual(self.radio.xmit, 0)
+        wait_for("the power", lambda: self.radio.power == 40)
+
+    def test_never_the_microphone(self):
+        """The slice transmits DAX audio only in a data mode."""
+        c = self.start()
+        c.ask("modulation:0,usb;", "modulation:0,usb")
+        c.ask("trx:0,true,tci;", "trx:0,false")
+        c.ask("tune:0,true;", "tune:0,false")
+        self.assertEqual(self.radio.count("^(TX|ZZTX1)"), 0)
+        c.ask("modulation:0,digu;", "modulation:0,digu")
+        c.ask("trx:0,true,tci;", "trx:0,true")
+        start = len(c.log)
+        self.radio.mode = "2"                   # the operator picks USB
+        c.wait("trx:0,false", start=start, timeout=2)
+        self.assertEqual(self.radio.xmit, 0)
+
+
+class KenwoodPower(unittest.TestCase):
+    def test_reading_never_changes_it(self):
+        """Hamlib's driver finds the range by setting 0 and 255."""
+        radio = SmartCat()
+        self.addCleanup(radio.close)
+        tcid = Tcid("-m", "2014", "-r", "127.0.0.1:%d" % radio.port,
+                    wait=None)
+        self.addCleanup(tcid.stop)
+        wait_for("the poll", lambda: radio.count("^FA$") > 3, 15)
+        time.sleep(2)
+        self.assertEqual(radio.count("^PC"), 0)
+
+
 def all_tests(suite):
     for item in suite:
         if isinstance(item, unittest.TestSuite):
