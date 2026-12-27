@@ -1214,6 +1214,7 @@ class FlexRadio:
         self.sent = []          # (time, command), without the pings
         self.links = []
         self.away = False
+        self.closed = False
         self.slice_dax = dax
         self.tx_dax = 0         # of the program that has the slice
         self.bound = []         # connections that joined it
@@ -1238,7 +1239,6 @@ class FlexRadio:
                 time.sleep(0.2)
         self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.udp.bind(("127.0.0.1", 4991))
-        self.closed = False
         for work in (self._accept, self._play, self._listen):
             threading.Thread(target=work, daemon=True).start()
 
@@ -1250,6 +1250,9 @@ class FlexRadio:
             try:
                 sock, _ = self.listener.accept()
             except OSError:
+                return
+            if self.closed:
+                sock.close()
                 return
             if self.away:
                 sock.close()
@@ -1385,6 +1388,10 @@ class FlexRadio:
                 data, _ = self.udp.recvfrom(9000)
             except OSError:
                 return
+            if self.closed:
+                return
+            if len(data) < 16:
+                continue
             head, number, oui, kind = struct.unpack(">4I", data[:16])
             stream = self.streams.get(number)
             if (stream and stream[0] == "dax_tx" and oui == 0x1C2D
@@ -1405,8 +1412,16 @@ class FlexRadio:
         self.links = []
 
     def close(self):
+        # Linux keeps a port as long as a thread is waiting on it, so wake
+        # them first.
         self.closed = True
         self.drop()
+        try:
+            socket.create_connection(("127.0.0.1", 4992), 1).close()
+            self.udp.sendto(b"", ("127.0.0.1", 4991))
+        except OSError:
+            pass
+        time.sleep(0.05)
         self.listener.close()
         self.udp.close()
 

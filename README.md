@@ -177,9 +177,6 @@ They use only simulated radios. The server tests need Python 3 and Hamlib's
 `rigctld`. One test listens on the network, which can make a firewall ask for
 permission, so it runs only with `TCID_TEST_NETWORK=1` set.
 
-Three of the server tests (`WithPlainRadio`) expect the speed of a newer Hamlib and
-fail with 4.6.2 on Linux, where Hamlib takes several times longer per command.
-
 ## License
 
 GPL-2.0-or-later. The command line follows Hamlib's `rigctld`, by Stephane
