@@ -72,7 +72,7 @@ Name the radio's sound device, or enough of the name to tell it apart:
   at the same time, and no other program's sounds can be transmitted.
 - On macOS, the system asks once whether the terminal program may use the
   microphone. That covers every sound input. If it is refused, tcid receives
-  silence.
+  silence, and warns after 10 seconds of it.
 - Levels are set in the system's sound settings (on Linux, `alsamixer`). tcid warns
   when the audio from the radio is so loud that it is distorted: lower the input
   level, and turn the card's automatic gain off. If transmitting gives little or

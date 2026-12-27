@@ -599,6 +599,44 @@ static void test_too_loud(void)
     pipe_destroy(&pipe);
 }
 
+static void nothing(struct pipe *pipe, int seconds)
+{
+    static const float zeros[SOUND_RATE];
+
+    while (seconds-- > 0)
+    {
+        pipe_put(pipe, zeros, SOUND_RATE, 1);
+    }
+}
+
+static void test_completely_silent(void)
+{
+    static struct pipe pipe;
+    int64_t told;
+
+    pipe_init(&pipe, on_news, NULL);
+    nothing(&pipe, 20);
+    CHECK(!pipe.silence_told_at);       /* nobody is listening */
+    pipe_listen(&pipe, true);
+    nothing(&pipe, 9);
+    loud(&pipe, 0.00001);               /* a quiet band is not silence */
+    nothing(&pipe, 9);
+    CHECK(!pipe.silence_told_at);
+    nothing(&pipe, 1);
+    CHECK(pipe.silence_told_at);
+    told = pipe.silence_told_at -= 601000;
+    nothing(&pipe, 30);
+    CHECK(pipe.silence_told_at == told);        /* once for each silence */
+    loud(&pipe, 0.1);
+    nothing(&pipe, 10);
+    CHECK(pipe.silence_told_at > told);
+    told = pipe.silence_told_at -= 60000;
+    loud(&pipe, 0.1);
+    nothing(&pipe, 10);
+    CHECK(pipe.silence_told_at == told);        /* and not often */
+    pipe_destroy(&pipe);
+}
+
 static void test_names(void)
 {
     static const char *const names[] =
@@ -629,6 +667,7 @@ int main(void)
     test_shrinking_packets();
     test_transmit();
     test_too_loud();
+    test_completely_silent();
     test_names();
     return DONE();
 }

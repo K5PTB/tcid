@@ -14,6 +14,8 @@
 #define CLIP_LEVEL      0.985f
 #define CLIP_COUNT      (SOUND_RATE / 1000)     /* in a second */
 #define CLIP_AGAIN_MS   60000
+#define ZEROS_MAX       (10 * SOUND_RATE)
+#define ZEROS_AGAIN_MS  600000
 #define TX_LATE_MAX     (SOUND_RATE * 6 / 10)   /* what a late start may add */
 #define TONE_HZ         1500.0  /* as AetherSDR's tune tone */
 #define TONE_LEVEL      0.5
@@ -61,9 +63,39 @@ static bool clips(struct pipe *p, float x)
     return true;
 }
 
+/* With the lock held. True if there has been nothing for a while: not even the
+ * noise that every sound input has. Once for each silence, and not often: a
+ * closed squelch can look the same. */
+static bool is_dead(struct pipe *p, float x)
+{
+    int64_t now;
+
+    if (x != 0.0f)
+    {
+        p->zeros = 0;
+        return false;
+    }
+
+    if (p->zeros >= ZEROS_MAX || ++p->zeros < ZEROS_MAX)
+    {
+        return false;
+    }
+
+    now = now_ms();
+
+    if (p->silence_told_at && now - p->silence_told_at < ZEROS_AGAIN_MS)
+    {
+        return false;
+    }
+
+    p->silence_told_at = now;
+    return true;
+}
+
 void pipe_put(struct pipe *p, const float *in, int n, int stride)
 {
     bool warn = false;
+    bool dead = false;
     bool tell;
     int i;
 
@@ -73,6 +105,7 @@ void pipe_put(struct pipe *p, const float *in, int n, int stride)
     {
         p->rx[(p->rx_at + p->rx_len) % PIPE_RX_MAX] = in[i * stride];
         warn |= clips(p, in[i * stride]);
+        dead |= is_dead(p, in[i * stride]);
 
         if (p->rx_len < PIPE_RX_MAX)
         {
@@ -92,6 +125,18 @@ void pipe_put(struct pipe *p, const float *in, int n, int stride)
         log_msg(LOG_ERROR, "sound: the audio from the radio is too loud and "
                 "distorted. Turn down the sound device's input level, and its "
                 "automatic gain off");
+    }
+
+    if (dead)
+    {
+        log_msg(LOG_ERROR, "sound: the audio from the radio has been completely "
+                "silent for 10 seconds. "
+#ifdef __APPLE__
+                "macOS does that to a program that may not use the microphone: "
+                "look in System Settings, Privacy & Security, Microphone, for "
+                "the app that started tcid. "
+#endif
+                "It can also be a closed squelch, or the wrong sound device");
     }
 
     if (tell)
