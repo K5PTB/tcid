@@ -42,6 +42,7 @@
 #define SLOW_PER_CYCLE     2
 #define REQS_PER_POLL      5
 #define DIAL_MS            1500 /* how long a dial counts as moving */
+#define POWER_NEAR         0.03f    /* radios round their power setting */
 #define REFUSALS           3    /* before a setting is taken as missing */
 
 enum step
@@ -667,20 +668,29 @@ static void get_split(struct radio *r)
 }
 
 /* The last over's readings say nothing about the next. */
-/* Puts back the power a tune carrier replaced. False if it is still owed. */
-static bool return_power(struct radio *r)
+/* Sets the power and finds out whether that was true. What the radio reports
+ * counts, not its answer to the command: OpenX6X00 obeys, but doesn't
+ * acknowledge it, and others might acknowledge without obeying. */
+static bool set_power(struct radio *r, float power)
 {
     value_t val;
 
+    memset(&val, 0, sizeof(val));
+    val.f = power;
+    set_level(r, RIG_LEVEL_RFPOWER, val);
+    return get_level(r, P_DRIVE, RIG_LEVEL_RFPOWER, &val)
+           && fabsf(val.f - power) <= POWER_NEAR;
+}
+
+/* Puts back the power a tune carrier replaced. False if it is still owed. */
+static bool return_power(struct radio *r)
+{
     if (!r->power_lent)
     {
         return true;
     }
 
-    memset(&val, 0, sizeof(val));
-    val.f = r->own_power;
-
-    if (!set_level(r, RIG_LEVEL_RFPOWER, val))
+    if (!set_power(r, r->own_power))
     {
         return false;
     }
@@ -1101,7 +1111,7 @@ static bool lend_power(struct radio *r, int64_t percent)
     /* Even if the next step fails: it may have arrived. */
     r->own_power = val.f;
     r->power_lent = true;
-    return set_percent(r, RIG_LEVEL_RFPOWER, percent);
+    return set_power(r, (float) percent / 100.0f);
 }
 
 static bool do_key(struct radio *r, const struct radio_req *req)
@@ -1185,7 +1195,7 @@ static void do_request(struct radio *r, const struct radio_req *req)
 
     case REQ_TUNE_POWER:
         ok = r->power_lent && r->keyed
-             && set_percent(r, RIG_LEVEL_RFPOWER, req->a);
+             && set_power(r, (float) req->a / 100.0f);
         break;
 
     case REQ_CW_SEND:

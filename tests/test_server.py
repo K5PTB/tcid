@@ -843,7 +843,18 @@ class WithSound(unittest.TestCase):
         self.radio.refuse = POWER
         c.ask("tune:0,true;", "tune:0,false")
         c.run(0.5)
-        # Nor anything else, until the radio has its own power back.
+        self.assertNotIn("key", self.order())
+        # The radio says it still has its own power, so all else is fine.
+        c.ask("trx:0,true;", "trx:0,true")
+        c.ask("trx:0,false;", "trx:0,false")
+
+    def test_no_keying_while_the_power_is_stuck(self):
+        c = self.start().client()
+        c.ask("drive:0,40;tune_drive:0,10;", "drive:0,40")
+        c.ask("tune:0,true;", "tune:0,true")
+        self.radio.refuse = POWER
+        c.ask("tune:0,false;", "tune:0,false")
+        self.radio.sent.clear()
         c.ask("trx:0,true;", "trx:0,false")
         self.assertNotIn("key", self.order())
         self.radio.refuse = None
@@ -885,6 +896,8 @@ class CivRadio:
         self.funcs = {0x22: 0, 0x40: 0}
         self.width = 0x31
         self.width_can_be_set = False
+        self.acknowledges = True    # says OK to a new level, ...
+        self.obeys = True           # ... and changes it
         self.delay = 0          # seconds before each answer
         self.asked = []
         self.listener = socket.create_server(("127.0.0.1", 0))
@@ -967,8 +980,9 @@ class CivRadio:
             if c == group and rest[0] in values:
                 size = 2 if c == 0x14 else 1
                 if len(rest) > 1:
-                    values[rest[0]] = int(rest[1:].hex())
-                    return ok
+                    if self.obeys:
+                        values[rest[0]] = int(rest[1:].hex())
+                    return ok if self.acknowledges else body
                 return body + self._bcd(values[rest[0]], size)
         return no
 
@@ -1100,6 +1114,39 @@ class WithPlainRadio(unittest.TestCase):
         self.assertEqual(self.radio.ptt, 1)
         c.ask("trx:0,false;", "trx:0,false")
         self.assertEqual(self.radio.ptt, 0)
+
+
+class PlainRadioTuning(unittest.TestCase):
+    """The same radio, with sound."""
+
+    def setUp(self):
+        self.radio = CivRadio()
+        self.addCleanup(self.radio.close)
+
+    def tune(self):
+        tcid = Tcid("-m", "3091", "-r", "127.0.0.1:%d" % self.radio.port,
+                    "--audio", "dummy")
+        self.addCleanup(tcid.stop)
+        c = tcid.client()
+        c.ask("tune_drive:0,10;", "tune_drive:0,10")
+        return c
+
+    def test_tune_without_an_acknowledgement(self):
+        """OpenX6X00 changes its power, but answers with the command."""
+        self.radio.acknowledges = False
+        c = self.tune()
+        c.ask("tune:0,true;", "tune:0,true")
+        self.assertEqual(self.radio.levels[0x0A], 25)
+        c.ask("tune:0,false;", "tune:0,false")
+        wait_for("the power", lambda: self.radio.levels[0x0A] == 128)
+        self.assertEqual(self.radio.ptt, 0)
+
+    def test_no_tune_if_the_power_did_not_change(self):
+        self.radio.obeys = False
+        c = self.tune()
+        c.ask("tune:0,true;", "tune:0,false")
+        c.run(0.5)
+        self.assertEqual(self.radio.count("1c 00 01"), 0)
 
 
 class FlexRadio:
