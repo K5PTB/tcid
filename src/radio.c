@@ -15,7 +15,10 @@
 #include <strings.h>
 #include <time.h>
 
+/* Hamlib 4.6 has this in rig.h. */
+#if __has_include(<hamlib/rig_state.h>)
 #include <hamlib/rig_state.h>
+#endif
 
 #include "map.h"
 #include "tci.h"

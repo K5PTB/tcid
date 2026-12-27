@@ -20,6 +20,7 @@
 #include "txlock.h"
 
 #define MAX_CLIENTS 32
+#define PROTO_TEXT_MAX 4096
 
 struct proto_radio
 {
@@ -63,7 +64,7 @@ struct proto
     int64_t cw_until;           /* when the radio's keyer should be done */
     bool cw_empty_sent;
     int64_t tx_freq;
-    char described[1024];       /* the last description sent */
+    char described[PROTO_TEXT_MAX];     /* the last description sent */
 };
 
 void proto_init(struct proto *p,

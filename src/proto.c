@@ -55,7 +55,7 @@ static const struct
 
 struct text
 {
-    char buf[4096];
+    char buf[PROTO_TEXT_MAX];
     size_t len;
 };
 
