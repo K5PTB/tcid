@@ -33,6 +33,7 @@
 #define QUEUE_LEN          64
 #define EVENT_LEN          256
 #define UNKEY_RETRY_MS     100
+#define UNKEY_PATIENCE_MS  500
 #define PTT_SETTLE_MS      300  /* some radios report PTT late */
 #define LOST_AFTER         3    /* link errors in a row */
 #define REOPEN_MIN_MS      1000
@@ -1028,7 +1029,12 @@ static void do_unkey(struct radio *r)
         return;
     }
 
-    if (!r->unkey_logged_at || now - r->unkey_logged_at > 5000)
+    /* Many radios need a moment, so only a lasting delay is worth a line. */
+    if (!r->unkey_logged_at)
+    {
+        r->unkey_logged_at = now - 5000 + UNKEY_PATIENCE_MS;
+    }
+    else if (now - r->unkey_logged_at > 5000)
     {
         log_msg(LOG_ERROR, "%s: the radio did not confirm the unkey; "
                 "still trying", r->info.name);
