@@ -48,9 +48,9 @@ endif()
 
 # Everything but the network and main(), so that the tests can use it.
 add_library(tcidcore STATIC
-  src/audio.c src/config.c src/cw.c src/map.c src/origin.c src/proto.c
-  src/radio.c src/resample.c src/sound.c src/state.c src/stream.c src/tci.c
-  src/txlock.c src/util.c)
+  src/audio.c src/config.c src/cw.c src/flex.c src/map.c src/origin.c
+  src/pipe.c src/proto.c src/radio.c src/resample.c src/sound.c src/state.c
+  src/stream.c src/tci.c src/txlock.c src/util.c)
 target_include_directories(tcidcore PUBLIC src)
 target_link_libraries(tcidcore PUBLIC PkgConfig::HAMLIB Threads::Threads
   miniaudio)

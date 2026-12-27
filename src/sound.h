@@ -12,6 +12,8 @@
 #include <stdint.h>
 #include <stdio.h>
 
+#include "pipe.h"
+
 /* The simulated device: a 1000 Hz tone comes in, and what goes out is only
  * measured. */
 #define SOUND_DUMMY "dummy"
@@ -28,15 +30,8 @@ void sound_destroy(struct sound *s);
 
 /* Is the output working right now? */
 bool sound_can_send(struct sound *s);
-/* Is received audio of any use? Without a listener there is no `notify`. */
-void sound_listen(struct sound *s, bool on);
-
-/* For struct audio_device; `ctx` is the struct sound. */
-int sound_read(void *ctx, float *out, int max);
-void sound_tx_start(void *ctx, bool tone, int prefill);
-void sound_tx_stop(void *ctx);
-void sound_write(void *ctx, const float *in, int n);
-int64_t sound_played(void *ctx);
+/* The samples to and from it. */
+struct pipe *sound_pipe(struct sound *s);
 
 /* Which of `n` names `wanted` means: the one it is, or the only one it is
  * part of, whatever the case. -1 if none, -2 if several. */

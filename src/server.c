@@ -15,6 +15,7 @@
 #include <libwebsockets.h>
 
 #include "audio.h"
+#include "flex.h"
 #include "proto.h"
 #include "radio.h"
 #include "sound.h"
@@ -62,6 +63,8 @@ struct server
     struct proto proto;
     struct audio audio;
     struct sound *sound[MAX_RADIOS];
+    struct flex *flex[MAX_RADIOS];
+    struct pipe *pipe[MAX_RADIOS];      /* of one of these, or NULL */
     struct radio *radio[MAX_RADIOS];
     struct radio_info info[MAX_RADIOS];
     struct session *session[MAX_CLIENTS];
@@ -224,9 +227,9 @@ static void follow(void)
 
         audio_pause(&srv.audio, r, busy);
 
-        if (srv.sound[r])
+        if (srv.pipe[r])
         {
-            sound_listen(srv.sound[r], !busy && audio_wanted(&srv.audio, r));
+            pipe_listen(srv.pipe[r], !busy && audio_wanted(&srv.audio, r));
         }
     }
 
@@ -579,38 +582,110 @@ static bool sound_ready(void *sound)
     return sound_can_send(sound);
 }
 
-static bool open_sound(int i, struct proto_radio *pr)
+static bool flex_ready(void *flex)
+{
+    return flex_can_send(flex);
+}
+
+static bool is_radio(const char *name)
+{
+    return strcasecmp(name, SOUND_RADIO) == 0;
+}
+
+/* A FlexRadio's second connection. It is of use without audio too. */
+static bool open_flex(int i, struct proto_radio *pr, int slice)
+{
+    const struct radio_config *cfg = &srv.cfg->radio[i];
+    bool out = is_radio(cfg->audio_out);
+    struct radio_hooks hooks = { 0 };
+
+    srv.flex[i] = flex_create(cfg->device, slice, is_radio(cfg->audio_in), out,
+                              on_news, NULL);
+
+    if (!srv.flex[i])
+    {
+        log_msg(LOG_ERROR, "can't start the connection for the radio's audio");
+        return false;
+    }
+
+    hooks.arg = srv.flex[i];
+    hooks.on_air = flex_on_air;
+
+    if (out)
+    {
+        hooks.prepare = flex_prepare;
+        hooks.over = flex_over;
+        pr->sound_ready = flex_ready;
+        pr->sound = srv.flex[i];
+    }
+
+    radio_set_hooks(srv.radio[i], &hooks);
+    return true;
+}
+
+static bool open_audio(int i, struct proto_radio *pr)
 {
     const struct radio_config *cfg = &srv.cfg->radio[i];
     struct audio_device *d = &srv.audio.device[i];
+    int slice = flex_slice(cfg->model);
+    bool in = is_radio(cfg->audio_in);
+    bool out = is_radio(cfg->audio_out);
 
-    if (!cfg->audio_in[0] && !cfg->audio_out[0])
+    if ((in || out) && slice < 0)
+    {
+        log_msg(LOG_ERROR, "audio = radio is only for a FlexRadio with one of "
+                "the SmartSDR models");
+        return false;
+    }
+
+    if ((in || out) && ((!in && cfg->audio_in[0])
+                        || (!out && cfg->audio_out[0])))
+    {
+        log_msg(LOG_ERROR, "audio_in and audio_out must both be the radio, or "
+                "neither");
+        return false;
+    }
+
+    if (slice >= 0 && !open_flex(i, pr, slice))
+    {
+        return false;
+    }
+
+    if (in || out)
+    {
+        srv.pipe[i] = flex_pipe(srv.flex[i]);
+    }
+    else if (cfg->audio_in[0] || cfg->audio_out[0])
+    {
+        srv.sound[i] = sound_create(cfg->audio_in, cfg->audio_out, on_news,
+                                    NULL);
+
+        if (!srv.sound[i])
+        {
+            log_msg(LOG_ERROR, "can't start the sound devices");
+            return false;
+        }
+
+        srv.pipe[i] = sound_pipe(srv.sound[i]);
+
+        if (cfg->audio_out[0])
+        {
+            pr->sound_ready = sound_ready;
+            pr->sound = srv.sound[i];
+        }
+    }
+    else
     {
         return true;
     }
 
-    srv.sound[i] = sound_create(cfg->audio_in, cfg->audio_out, on_news, NULL);
-
-    if (!srv.sound[i])
-    {
-        log_msg(LOG_ERROR, "can't start the sound devices");
-        return false;
-    }
-
-    d->ctx = srv.sound[i];
-    d->read = sound_read;
-    d->tx_start = sound_tx_start;
-    d->tx_stop = sound_tx_stop;
-    d->write = sound_write;
-    d->played = sound_played;
+    d->ctx = srv.pipe[i];
+    d->read = pipe_read;
+    d->tx_start = pipe_tx_start;
+    d->tx_stop = pipe_tx_stop;
+    d->write = pipe_write;
+    d->played = pipe_played;
     srv.proto.audio = &srv.audio;
-
-    if (cfg->audio_out[0])
-    {
-        pr->sound_ready = sound_ready;
-        pr->sound = srv.sound[i];
-    }
-
     return true;
 }
 
@@ -638,7 +713,7 @@ static bool open_radios(void)
         pr.submit = submit;
         pr.ctx = srv.radio[i];
 
-        if (!open_sound(i, &pr))
+        if (!open_audio(i, &pr))
         {
             return false;
         }
@@ -721,6 +796,7 @@ bool server_run(const struct config *cfg)
     {
         radio_destroy(srv.radio[i]);
         sound_destroy(srv.sound[i]);
+        flex_destroy(srv.flex[i]);
     }
 
     /* Clients that leave from here on have no radio to unkey. */

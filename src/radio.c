@@ -103,6 +103,8 @@ struct radio
     int reqs_since_poll;
     int64_t dial_until;         /* the operator is turning the dial */
     bool dial_turn;             /* the frequency is next */
+    struct radio_hooks hooks;
+    bool prepared;              /* hooks.over() is still to come */
     bool power_lent;            /* `own_power` must be put back */
     float own_power;
     int64_t last_rit;
@@ -699,6 +701,15 @@ static bool return_power(struct radio *r)
     return true;
 }
 
+static void tx_over(struct radio *r)
+{
+    if (r->prepared)
+    {
+        r->prepared = false;
+        r->hooks.over(r->hooks.arg);
+    }
+}
+
 static void forget_tx_meters(struct radio *r)
 {
     rstate_forget(&r->state, P_TX_POWER);
@@ -708,7 +719,19 @@ static void forget_tx_meters(struct radio *r)
 /* False if there was no answer. */
 static bool read_ptt(struct radio *r, ptt_t *ptt)
 {
-    int rc = rig_get_ptt(r->rig, RIG_VFO_CURR, ptt);
+    int rc;
+
+    if (r->hooks.on_air)
+    {
+        bool on = false;
+        bool known = r->hooks.on_air(r->hooks.arg, &on);
+
+        *ptt = on ? RIG_PTT_ON : RIG_PTT_OFF;
+        r->ptt_answered = r->ptt_answered || known;
+        return known;
+    }
+
+    rc = rig_get_ptt(r->rig, RIG_VFO_CURR, ptt);
 
     if (rc == RIG_OK)
     {
@@ -749,6 +772,7 @@ static void get_ptt(struct radio *r)
         r->keyed = false;
         forget_tx_meters(r);
         post(r, &ev);
+        tx_over(r);
     }
 }
 
@@ -1060,6 +1084,7 @@ static bool try_unkey(struct radio *r)
     r->keyed = false;
     rstate_set(&r->state, P_TRX, 0, 0);
     forget_tx_meters(r);
+    tx_over(r);
     return_power(r);
     return true;
 }
@@ -1121,6 +1146,26 @@ static bool do_key(struct radio *r, const struct radio_req *req)
     {
         return_power(r);
         return false;
+    }
+
+    if (req->a && r->hooks.prepare)
+    {
+        bool ok;
+
+        r->prepared = true;
+        ok = r->hooks.prepare(r->hooks.arg);
+
+        /* That may have taken a while. */
+        pthread_mutex_lock(&r->lock);
+        ok = ok && !r->want_unkey && !r->stopping;
+        pthread_mutex_unlock(&r->lock);
+
+        if (!ok)
+        {
+            tx_over(r);
+            return_power(r);
+            return false;
+        }
     }
 
     /* From here on tcid owes the radio an unkey, even if this fails: the
@@ -1814,6 +1859,11 @@ struct radio *radio_create(const struct radio_config *cfg,
     read_info(r);
     rstate_set(&r->state, P_TX_ENABLE, 0, 0);
     return r;
+}
+
+void radio_set_hooks(struct radio *r, const struct radio_hooks *hooks)
+{
+    r->hooks = *hooks;
 }
 
 bool radio_start(struct radio *r)

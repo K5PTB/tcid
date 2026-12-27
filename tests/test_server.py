@@ -1187,18 +1187,45 @@ class PlainRadioTuning(unittest.TestCase):
 
 
 class FlexRadio:
-    """The little of a FlexRadio that Hamlib's SmartSDR driver uses. That
-    driver reports success whether or not anything reached the radio."""
+    """The little of a FlexRadio that tcid and Hamlib's SmartSDR driver use.
+    That driver reports success whether or not anything reached the radio."""
 
-    def __init__(self):
+    HANDLE = 0x12345678
+
+    def __init__(self, dax=0):
         self.hz = 14074000
         self.xmit = 0
-        self.sent = []
+        self.sent = []          # (time, command), without the pings
         self.links = []
         self.away = False
-        # Hamlib insists on this port.
-        self.listener = socket.create_server(("127.0.0.1", 4992))
-        threading.Thread(target=self._accept, daemon=True).start()
+        self.slice_dax = dax
+        self.tx_dax = 0
+        self.streams = {}       # id: [type, channel, (host, port), tx]
+        self.refuse = None      # answer commands like this with an error
+        self.deaf = 0           # ignore this many unkeys
+        self.skip = 0           # lose this many packets, once
+        self.mic_on_air = False
+        self.heard = []         # what was transmitted
+        self.counts = []
+        self.lock = threading.RLock()
+        # Hamlib insists on this port. Another test may be using it.
+        end = time.monotonic() + 100
+        while True:
+            try:
+                self.listener = socket.create_server(("127.0.0.1", 4992))
+                break
+            except OSError:
+                if time.monotonic() > end:
+                    raise unittest.SkipTest("port 4992 is in use")
+                time.sleep(0.2)
+        self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.udp.bind(("127.0.0.1", 4991))
+        self.closed = False
+        for work in (self._accept, self._play, self._listen):
+            threading.Thread(target=work, daemon=True).start()
+
+    def commands(self, pattern):
+        return [c for _, c in self.sent if re.search(pattern, c)]
 
     def _accept(self):
         while True:
@@ -1213,25 +1240,118 @@ class FlexRadio:
             threading.Thread(target=self._serve, args=(sock,),
                              daemon=True).start()
 
+    def _tell(self, text, only=None):
+        for sock in [only] if only else list(self.links):
+            try:
+                sock.sendall(("S%X|%s\n" % (self.HANDLE, text)).encode())
+            except OSError:
+                pass
+
+    def _slice(self):
+        return ("slice 0 in_use=1 RF_frequency=%.6f mode=USB filter_lo=0 "
+                "filter_hi=2800 dax=%d dax_clients=0 tx=1"
+                % (self.hz / 1e6, self.slice_dax))
+
+    def _interlock(self):
+        return ("interlock tx_client_handle=0x00000000 state=%s reason= "
+                "source= tx_allowed=1"
+                % ("TRANSMITTING" if self.xmit else "READY"))
+
     def _serve(self, sock):
+        port = [None]
         try:
             sock.sendall(b"V1.4.0.0\nH12345678\n")
             for line in sock.makefile("r"):
                 number, _, command = line.strip().partition("|")
-                self.sent.append(command)
-                sock.sendall(("R%s|0|\n" % number[1:]).encode())
-                word = command.split()
-                if command.startswith("sub slice"):
-                    sock.sendall((
-                        "S1|slice 0 in_use=1 RF_frequency=%.6f mode=USB "
-                        "filter_lo=0 filter_hi=2800 tx=1\n"
-                        % (self.hz / 1e6)).encode())
-                elif command.startswith("slice tune"):
-                    self.hz = round(float(word[3]) * 1e6)
-                elif word[0] == "xmit":
-                    self.xmit = int(word[1])
+                with self.lock:
+                    self._command(sock, port, number[1:], command)
         except (OSError, ValueError):
             pass
+
+    def _command(self, sock, port, number, command):
+        word = command.split()
+        if command != "ping":
+            self.sent.append((time.monotonic(), command))
+        if self.refuse and re.search(self.refuse, command):
+            sock.sendall(("R%s|50000016|\n" % number).encode())
+            return
+        body = ""
+        later = []
+        if command.startswith("client udpport"):
+            port[0] = (sock.getpeername()[0], int(word[2]))
+        elif command.startswith("sub slice"):
+            later = [(self._slice(), sock)]
+        elif command.startswith("sub tx"):
+            later = [("transmit freq=14.074000 rfpower=50 dax=%d "
+                      "sb_monitor=0" % self.tx_dax, sock),
+                     (self._interlock(), sock)]
+        elif command.startswith("slice tune"):
+            self.hz = round(float(word[3]) * 1e6)
+        elif command.startswith("slice set 0 dax="):
+            self.slice_dax = int(command.split("=")[1])
+        elif command.startswith("transmit set dax="):
+            self.tx_dax = int(command[-1])
+        elif command.startswith("stream create"):
+            kind = re.search("type=([a-z_]+)", command)[1]
+            channel = re.search("dax_channel=([0-9]+)", command)
+            new = 0x04000000 + len(self.sent)
+            self.streams[new] = [kind, int(channel[1]) if channel else 0,
+                                 port[0], 0]
+            body = "%X" % new
+            later = [("stream 0x%08X type=%s tx=0" % (new, kind), None)]
+        elif command.startswith("stream remove"):
+            self.streams.pop(int(word[2], 16), None)
+        elif command.startswith("stream set"):
+            self.streams[int(word[2], 16)][3] = int(command[-1])
+        elif word[0] == "xmit":
+            if word[1] == "0" and self.deaf:
+                self.deaf -= 1
+            else:
+                self.xmit = int(word[1])
+                later = [(self._interlock(), None)]
+        sock.sendall(("R%s|0|%s\n" % (number, body)).encode())
+        for text, only in later:
+            self._tell(text, only)
+
+    def _play(self):
+        """A 1000 Hz tone on every receive stream, 24 kHz stereo."""
+        start = time.monotonic()
+        n = 0
+        while not self.closed:
+            data = b"".join(
+                struct.pack(">f", 0.25 * math.sin(
+                    2 * math.pi * 1000 * (n * 128 + i) / 24000)) * 2
+                for i in range(128))
+            with self.lock:
+                if self.xmit and not (self.tx_dax and any(
+                        s[0] == "dax_tx" and s[3]
+                        for s in self.streams.values())):
+                    self.mic_on_air = True
+                for number, s in self.streams.items():
+                    if s[0] == "dax_rx" and s[1] == self.slice_dax and s[2]:
+                        if self.skip:
+                            self.skip -= 1
+                            continue
+                        self.udp.sendto(struct.pack(
+                            ">7I", 0x38D00000 | (n & 15) << 16 | 263, number,
+                            0x1C2D, 0x534C03E3, 0, 0, 0) + data, s[2])
+            n += 1
+            time.sleep(max(0, start + n * 128 / 24000 - time.monotonic()))
+
+    def _listen(self):
+        while True:
+            try:
+                data, _ = self.udp.recvfrom(9000)
+            except OSError:
+                return
+            head, number, oui, kind = struct.unpack(">4I", data[:16])
+            stream = self.streams.get(number)
+            if (stream and stream[0] == "dax_tx" and oui == 0x1C2D
+                    and kind == 0x534C0123 and len(data) == 284
+                    and (head & 0xFFFF) * 4 == len(data) and self.xmit):
+                self.counts.append(head >> 16 & 15)
+                self.heard += [v / 32768 for v in
+                               struct.unpack(">128h", data[28:])]
 
     def drop(self):
         self.away = True
@@ -1243,17 +1363,15 @@ class FlexRadio:
         self.links = []
 
     def close(self):
+        self.closed = True
         self.drop()
         self.listener.close()
+        self.udp.close()
 
 
 class WithFlex(unittest.TestCase):
     def test_lost_connection(self):
-        """One test, because the port is fixed."""
-        try:
-            radio = FlexRadio()
-        except OSError:
-            self.skipTest("port 4992 is in use")
+        radio = FlexRadio()
         self.addCleanup(radio.close)
         tcid = Tcid("-m", "23005", "-r", "localhost")
         self.addCleanup(tcid.stop)
@@ -1288,6 +1406,136 @@ class WithFlex(unittest.TestCase):
         radio.away = False
         c.wait("trx:0,false", start=lost, timeout=10)
         self.assertEqual(radio.xmit, 0)
+
+
+class FlexAudio(unittest.TestCase):
+    """Audio straight from and to the radio, with no sound device."""
+
+    def start(self, wait="receiving slice A", **kwargs):
+        self.radio = FlexRadio(**kwargs)
+        self.addCleanup(self.radio.close)
+        self.tcid = Tcid("-m", "23005", "-r", "localhost", "--audio", "radio")
+        self.addCleanup(self.tcid.stop)
+        self.tcid.wait_log(wait)
+        c = self.tcid.client()
+        c.ask("audio_samplerate:24000;", "audio_samplerate:24000")
+        c.ask("audio_stream_channels:1;", "audio_stream_channels:1")
+        return c
+
+    def test_receive(self):
+        c = self.start(dax=3)
+        c.ask("audio_start:0;", "audio_start:0")
+        c.run(1.0)
+        self.radio.skip = 5
+        c.run(1.5)
+        x = [v for _, _, d in c.frames
+             for v in struct.unpack("<%df" % (len(d) // 4), d)]
+        seconds = c.frames[-1][0] - c.frames[0][0]
+        self.assertAlmostEqual(len(x) / seconds, 24000, delta=1200)
+        self.assertAlmostEqual(tone_level(x[4800:14400], 1000, 24000), 0.25,
+                               delta=0.003)
+        # The lost packets are silence, and what follows is still in step.
+        still = max((len(m) for m in re.findall(
+            "1+", "".join("01"[abs(v) < 1e-6] for v in x))), default=0)
+        self.assertAlmostEqual(still, 5 * 128, delta=60)
+        late = x[36000:45600]
+        step = 2 * math.pi * 1000 / 24000
+        whole = [a for a in (x[4800:14400], late)]
+        phase = [math.atan2(sum(v * math.cos(step * i)
+                                for i, v in enumerate(a)),
+                            sum(v * math.sin(step * i)
+                                for i, v in enumerate(a))) for a in whole]
+        self.assertAlmostEqual(phase[0], phase[1], delta=0.05)
+        # The channel was there already, so it isn't tcid's to change.
+        self.tcid.stop()
+        self.assertEqual(self.radio.commands("slice set"), [])
+        self.assertEqual(self.radio.streams, {})
+
+    def test_channel_of_its_own(self):
+        c = self.start()
+        self.assertEqual(self.radio.slice_dax, 1)
+        c.ask("audio_start:0;", "audio_start:0")
+        c.run(0.5)
+        self.assertTrue(c.frames)
+        self.tcid.stop()
+        self.assertEqual(self.radio.slice_dax, 0)
+        self.assertEqual(self.radio.commands("transmit|xmit"), [])
+
+    def test_transmit(self):
+        c = self.start(dax=1)
+        WithSound.play(c)
+        for turn in range(2):
+            self.radio.heard.clear()
+            c.ask("trx:0,true,tci;", "trx:0,true")
+            c.run(1.2)
+            c.ask("trx:0,false;", "trx:0,false")
+            self.assertEqual(self.radio.xmit, 0)
+            x = self.radio.heard[4800:19200]
+            self.assertEqual(len(x), 14400)
+            self.assertAlmostEqual(tone_level(x, 1500, 24000), 0.5,
+                                   delta=0.003)
+            wait_for("the microphone", lambda: self.radio.tx_dax == 0)
+        self.assertFalse(self.radio.mic_on_air)
+        n = self.radio.counts
+        self.assertGreater(sum((b - a) & 15 == 1 for a, b in zip(n, n[1:])),
+                           len(n) - 3)
+        self.assertEqual(len(self.radio.commands("type=dax_tx")), 1)
+        self.assertTrue(self.tcid.has("peak -6.0 dB, 0 ms missing"))
+
+    def test_never_the_microphone(self):
+        for refuse in ("transmit set dax=1", "stream create type=dax_tx",
+                       "stream set"):
+            with self.subTest(refuse=refuse):
+                c = self.start(dax=1)
+                self.radio.refuse = refuse
+                c.ask("trx:0,true,tci;", "trx:0,false", timeout=4)
+                c.run(0.3)
+                self.assertEqual(self.radio.commands("xmit 1"), [])
+                self.assertEqual(self.radio.tx_dax, 0)
+                self.tcid.stop()
+                self.radio.close()
+
+    def test_unkey_while_getting_ready(self):
+        c = self.start(dax=1)
+        self.radio.refuse = "transmit set dax=1"
+        c.send("trx:0,true,tci;")
+        c.run(0.3)
+        c.send("trx:0,false;")
+        self.radio.refuse = None
+        c.run(2.5)
+        self.assertEqual(self.radio.xmit, 0)
+        self.assertEqual(self.radio.commands("xmit 1"), [])
+        self.assertEqual(self.radio.tx_dax, 0)
+
+    def test_unkey_is_what_the_radio_says(self):
+        """Hamlib's driver would call the first try a success."""
+        c = self.start(dax=1)
+        c.ask("trx:0,true,tci;", "trx:0,true")
+        self.radio.deaf = 5
+        start = len(c.log)
+        c.send("trx:0,false;")
+        c.run(0.3)
+        self.assertEqual(self.radio.xmit, 1)
+        self.assertNotIn("trx:0,false", c.log[start:])
+        c.wait("trx:0,false", start=start)
+        self.assertEqual(self.radio.xmit, 0)
+
+    def test_tune_and_stop(self):
+        c = self.start(dax=1)
+        c.ask("tune:0,true;", "tune:0,true")
+        c.run(0.6)
+        self.assertAlmostEqual(tone_level(self.radio.heard[2400:12000], 1500,
+                                          24000), 0.5, delta=0.003)
+        self.tcid.stop()
+        self.assertEqual(self.radio.xmit, 0)
+        self.assertEqual(self.radio.tx_dax, 0)
+        self.assertFalse(self.radio.mic_on_air)
+
+    def test_only_for_a_flex(self):
+        done = subprocess.run([TCID, "-m", "1", "--audio", "radio"],
+                              capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("only for a FlexRadio", done.stderr)
 
 
 def all_tests(suite):

@@ -12,8 +12,9 @@ It also carries the radio's audio, both ways, over the same connection. A progra
 that uses tcid needs no sound device or virtual audio cable of its own.
 
 **Status:** early. It controls one radio. Control has been tried with a Xiegu
-X6200 and a FLEX-6500, and receive audio with the X6200 on a Raspberry Pi 5
-(Debian 13). Transmit audio has been tested only with simulated radios.
+X6200 and a FLEX-6500, and audio both ways with the X6200 on a Raspberry Pi 5
+(Debian 13). Audio straight from a FlexRadio has been tested only with a simulated
+one.
 
 ## Build
 
@@ -62,6 +63,27 @@ Name the radio's sound device, or enough of the name to tell it apart:
   silence.
 - Levels are set in the system's sound settings (on Linux, `alsamixer`).
 - `--audio dummy` is a simulated device: a 1000 Hz tone comes in.
+
+### FlexRadio
+
+    build/tcid -m 23005 -r 192.168.1.50 --audio radio
+
+`--audio radio` takes the audio straight from the radio over the network, and sends
+it there. No DAX program or DAX sound device is needed.
+
+- The slice must already be open in SmartSDR, AetherSDR or a Maestro. The model
+  number chooses it: 23005 is slice A, 23006 slice B, up to 23012 for H.
+- The radio sends a slice's audio on a DAX channel. If the slice has none, tcid
+  sets a free one, and clears it when it stops.
+- To transmit a program's audio, tcid turns on the radio's DAX setting for
+  transmit just before keying and turns it off afterwards. If the radio doesn't
+  confirm that, tcid doesn't key: the microphone would be on the air.
+- Whether the radio is transmitting comes from the radio itself, with or without
+  `--audio radio`. Hamlib's driver reports only what it last asked for.
+- Hamlib's driver can't set the power, so `tune` goes out at the power set on the
+  radio, not at its tune power.
+
+### Radios with a sound card
 
 **Check which input your radio transmits from.** tcid can't see that. Many radios
 use their USB input only in a data mode, and the microphone in plain USB or LSB,

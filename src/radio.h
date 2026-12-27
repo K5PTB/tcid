@@ -83,6 +83,21 @@ RIG *radio_make_rig(const struct radio_config *cfg, char *err, size_t errlen);
 struct radio *radio_create(const struct radio_config *cfg,
                            void (*notify)(void *), void *arg,
                            char *err, size_t errlen);
+
+/* For a radio whose audio, or whose real transmit state, comes another way
+ * than through Hamlib. Called on the radio's thread; any may be NULL. */
+struct radio_hooks
+{
+    void *arg;
+    /* Makes the radio take the computer's audio. It isn't keyed if false. */
+    bool (*prepare)(void *arg);
+    void (*over)(void *arg);    /* off the air again, or never on it */
+    /* False if not known. */
+    bool (*on_air)(void *arg, bool *on);
+};
+
+/* Before radio_start(). */
+void radio_set_hooks(struct radio *r, const struct radio_hooks *hooks);
 bool radio_start(struct radio *r);
 /* Unkeys the radio if tcid keyed it, then closes it. */
 void radio_destroy(struct radio *r);

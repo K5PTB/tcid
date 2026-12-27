@@ -21,29 +21,17 @@
 
 #include "miniaudio.h"
 
+#include "pipe.h"
 #include "resample.h"
 #include "util.h"
 
 #define PERIOD_MS       10
-#define RX_MAX          SOUND_RATE              /* a second */
-#define TX_MAX          (2 * SOUND_RATE)
-#define TX_LATE_MAX     (SOUND_RATE * 6 / 10)   /* what a late start may add */
 #define RETRY_MS        2000
 #define SILENT_MS       2000    /* a device this quiet is gone */
-#define TONE_HZ         1500.0  /* as AetherSDR's tune tone */
-#define TONE_LEVEL      0.5
-#define TONE_RAMP       (TONE_LEVEL / (SOUND_RATE / 200))       /* 5 ms */
 #define DUMMY_HZ        1000.0
 #define DUMMY_LEVEL     0.1
 #define TWO_PI          6.28318530717958647693
 #define NAMES_MAX       64
-
-enum tx_mode
-{
-    TX_SILENT,
-    TX_AUDIO,
-    TX_TONE
-};
 
 struct half
 {
@@ -66,33 +54,13 @@ struct sound
 {
     struct half in;
     struct half out;
-    void (*notify)(void *);
-    void *notify_arg;
+    struct pipe pipe;
     pthread_t thread;
     bool started;
     double dummy_phase;
 
     pthread_mutex_t lock;
     bool stopping;
-    bool listening;
-    float rx[RX_MAX];
-    int rx_at;
-    int rx_len;
-
-    enum tx_mode mode;
-    float tx[TX_MAX];
-    int tx_at;
-    int tx_len;
-    int prefill;
-    bool running;               /* enough has come in to start */
-    int64_t written_at;         /* `played` at the first write, -1 = none */
-    int64_t played;
-    int64_t sent;
-    int64_t gap;                /* silence since the audio ran out */
-    int64_t missing;            /* ... that had more audio after it */
-    float peak;
-    double tone_phase;
-    double tone_level;
 };
 
 /* Tried in this order. On Linux, sound cards are opened directly: no other
@@ -132,119 +100,30 @@ static ma_context *context_for(int i)
 
 /* ---- the devices' threads ---- */
 
+static void alive(struct sound *s, struct half *h)
+{
+    pthread_mutex_lock(&s->lock);
+    h->heard_at = now_ms();
+    pthread_mutex_unlock(&s->lock);
+}
+
 static void took_in(struct sound *s, const float *in, int n, int stride)
 {
-    bool tell;
-    int i;
-
-    pthread_mutex_lock(&s->lock);
-    s->in.heard_at = now_ms();
-
-    for (i = 0; s->listening && i < n; i++)
-    {
-        s->rx[(s->rx_at + s->rx_len) % RX_MAX] = in[i * stride];
-
-        if (s->rx_len < RX_MAX)
-        {
-            s->rx_len++;
-        }
-        else
-        {
-            s->rx_at = (s->rx_at + 1) % RX_MAX;
-        }
-    }
-
-    tell = s->listening;
-    pthread_mutex_unlock(&s->lock);
-
-    if (tell)
-    {
-        s->notify(s->notify_arg);
-    }
-}
-
-static float next_tone(struct sound *s, bool on)
-{
-    float x;
-
-    s->tone_level += on ? TONE_RAMP : -TONE_RAMP;
-    s->tone_level = s->tone_level > TONE_LEVEL ? TONE_LEVEL
-                    : s->tone_level < 0.0 ? 0.0 : s->tone_level;
-    x = (float)(s->tone_level * sin(s->tone_phase));
-    s->tone_phase = fmod(s->tone_phase + TWO_PI * TONE_HZ / SOUND_RATE, TWO_PI);
-    return x;
-}
-
-static float next_audio(struct sound *s)
-{
-    float x;
-
-    if (!s->running)
-    {
-        return 0.0f;
-    }
-
-    if (!s->tx_len)
-    {
-        s->gap++;
-        return 0.0f;
-    }
-
-    x = s->tx[s->tx_at];
-    s->tx_at = (s->tx_at + 1) % TX_MAX;
-    s->tx_len--;
-    s->sent++;
-    return x;
+    alive(s, &s->in);
+    pipe_put(&s->pipe, in, n, stride);
 }
 
 static void put_out(struct sound *s, float *out, int n)
 {
-    bool tell;
     int i;
 
-    pthread_mutex_lock(&s->lock);
-    s->out.heard_at = now_ms();
+    alive(s, &s->out);
+    pipe_take(&s->pipe, out, n);
 
-    if (s->mode == TX_AUDIO && !s->running && s->tx_len
-            && (s->tx_len >= s->prefill
-                || s->played - s->written_at >= s->prefill))
+    /* Both channels of a stereo device get it. Backwards, in place. */
+    for (i = n - 1; i >= 0; i--)
     {
-        s->running = true;
-    }
-
-    for (i = 0; i < n; i++)
-    {
-        float x = 0.0f;
-
-        if (s->mode == TX_TONE || s->tone_level > 0.0)
-        {
-            x = next_tone(s, s->mode == TX_TONE);
-        }
-
-        if (s->mode == TX_AUDIO)
-        {
-            x += next_audio(s);
-        }
-
-        if (fabsf(x) > s->peak)
-        {
-            s->peak = fabsf(x);
-        }
-
-        out[2 * i] = out[2 * i + 1] = x;
-    }
-
-    if (s->mode != TX_SILENT)
-    {
-        s->played += n;
-    }
-
-    tell = s->mode == TX_AUDIO;
-    pthread_mutex_unlock(&s->lock);
-
-    if (tell)
-    {
-        s->notify(s->notify_arg);
+        out[2 * i] = out[2 * i + 1] = out[i];
     }
 }
 
@@ -625,8 +504,7 @@ struct sound *sound_create(const char *in, const char *out,
         return NULL;
     }
 
-    s->notify = notify;
-    s->notify_arg = arg;
+    pipe_init(&s->pipe, notify, arg);
     set_up(&s->in, "receive from", in, ma_device_type_capture);
     set_up(&s->out, "transmit to", out, ma_device_type_playback);
     pthread_mutex_init(&s->lock, NULL);
@@ -656,6 +534,7 @@ void sound_destroy(struct sound *s)
         pthread_join(s->thread, NULL);
     }
 
+    pipe_destroy(&s->pipe);
     pthread_mutex_destroy(&s->lock);
     free(s);
 }
@@ -671,131 +550,9 @@ bool sound_can_send(struct sound *s)
     return ok;
 }
 
-void sound_listen(struct sound *s, bool on)
+struct pipe *sound_pipe(struct sound *s)
 {
-    pthread_mutex_lock(&s->lock);
-
-    if (s->listening != on)
-    {
-        s->listening = on;
-        s->rx_len = 0;
-    }
-
-    pthread_mutex_unlock(&s->lock);
-}
-
-int sound_read(void *ctx, float *out, int max)
-{
-    struct sound *s = ctx;
-    int n;
-    int i;
-
-    pthread_mutex_lock(&s->lock);
-    n = s->rx_len < max ? s->rx_len : max;
-
-    for (i = 0; i < n; i++)
-    {
-        out[i] = s->rx[(s->rx_at + i) % RX_MAX];
-    }
-
-    s->rx_at = (s->rx_at + n) % RX_MAX;
-    s->rx_len -= n;
-    pthread_mutex_unlock(&s->lock);
-    return n;
-}
-
-void sound_tx_start(void *ctx, bool tone, int prefill)
-{
-    struct sound *s = ctx;
-
-    pthread_mutex_lock(&s->lock);
-    s->mode = tone ? TX_TONE : TX_AUDIO;
-    s->prefill = prefill;
-    s->running = false;
-    s->tx_len = 0;
-    s->written_at = -1;
-    s->played = s->sent = s->gap = s->missing = 0;
-    s->peak = 0.0f;
-    pthread_mutex_unlock(&s->lock);
-}
-
-void sound_tx_stop(void *ctx)
-{
-    struct sound *s = ctx;
-    enum tx_mode mode;
-    int64_t played;
-    int64_t sent;
-    int64_t missing;
-    float peak;
-
-    pthread_mutex_lock(&s->lock);
-    mode = s->mode;
-    played = s->played;
-    sent = s->sent;
-    missing = s->missing;
-    peak = s->peak;
-    s->mode = TX_SILENT;
-    s->tx_len = 0;
-    pthread_mutex_unlock(&s->lock);
-
-    if (mode == TX_SILENT)
-    {
-        return;
-    }
-
-    log_msg(LOG_INFO, "sound: sent %.2f s of %s, peak %.1f dB, %lld ms missing",
-            (double)(mode == TX_TONE ? played : sent) / SOUND_RATE,
-            mode == TX_TONE ? "tone" : "audio",
-            peak > 0.0f ? 20.0 * log10(peak) : -99.0,
-            (long long)(missing / (SOUND_RATE / 1000)));
-}
-
-void sound_write(void *ctx, const float *in, int n)
-{
-    struct sound *s = ctx;
-    int limit;
-    int i;
-
-    pthread_mutex_lock(&s->lock);
-
-    if (s->mode == TX_AUDIO && n > 0)
-    {
-        limit = s->prefill + TX_LATE_MAX;
-        limit = limit > TX_MAX ? TX_MAX : limit;
-        s->missing += s->gap;
-        s->gap = 0;
-
-        if (s->written_at < 0)
-        {
-            s->written_at = s->played;
-        }
-
-        for (i = 0; i < n; i++)
-        {
-            if (s->tx_len == limit)
-            {
-                /* Better a gap than being on the air ever later. */
-                s->tx_at = (s->tx_at + 1) % TX_MAX;
-                s->tx_len--;
-                s->missing++;
-            }
-
-            s->tx[(s->tx_at + s->tx_len++) % TX_MAX] = in[i];
-        }
-    }
-
-    pthread_mutex_unlock(&s->lock);
-}
-
-int64_t sound_played(void *ctx)
-{
-    struct sound *s = ctx;
-    int64_t played;
-
-    pthread_mutex_lock(&s->lock);
-    played = s->played;
-    pthread_mutex_unlock(&s->lock);
-    return played;
+    return &s->pipe;
 }
 
 void sound_list(FILE *to)
