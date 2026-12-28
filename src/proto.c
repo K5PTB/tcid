@@ -677,6 +677,9 @@ static void cmd_trx(struct proto *p, unsigned client, int r,
         {
             return;             /* the answer comes from the radio */
         }
+
+        log_msg(LOG_INFO, "client %u asks to start transmitting: not possible "
+                "now, or already on", client);
     }
 
     text_init(&t);

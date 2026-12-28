@@ -28,6 +28,7 @@
 #define EVENT_LEN          256
 #define UNKEY_RETRY_MS     100
 #define UNKEY_PATIENCE_MS  500
+#define SLOW_UNKEY_MS      300     /* worth a word in the log */
 #define PTT_SETTLE_MS      2000 /* some radios report PTT late */
 #define PTT_OFF_READS      2    /* one "off" can be a slip */
 #define LOST_AFTER         3    /* link errors in a row */
@@ -75,6 +76,7 @@ struct radio
     bool want_unkey;
     struct radio_info shared_info;
     unsigned unkey_client;
+    int64_t unkey_asked_at;     /* 0 = nobody is waiting for one */
 
     /* The rest belongs to the thread. */
     RIG *rig;
@@ -84,6 +86,7 @@ struct radio
     bool cw_sending;
     bool ptt_answered;          /* it has said whether it is transmitting */
     int64_t keyed_at;
+    int64_t on_air_since;       /* whoever keyed it; 0 = receiving */
     bool keyed_seen;            /* the radio has said so since then */
     int off_reads;              /* and this often in a row that it isn't */
     int64_t unkey_retry_at;
@@ -338,6 +341,18 @@ static void drop_request(struct radio *r, int i)
     r->q_len--;
 }
 
+/* The lock is held. Client 0 is tcid itself. */
+static void ask_unkey(struct radio *r, unsigned client)
+{
+    r->want_unkey = true;
+    r->unkey_client = client;
+
+    if (!r->unkey_asked_at)
+    {
+        r->unkey_asked_at = now_ms();
+    }
+}
+
 bool radio_submit(struct radio *r, const struct radio_req *req)
 {
     bool ok = true;
@@ -361,8 +376,7 @@ bool radio_submit(struct radio *r, const struct radio_req *req)
 
     if (req->kind == REQ_UNKEY)
     {
-        r->want_unkey = true;
-        r->unkey_client = req->client;
+        ask_unkey(r, req->client);
     }
     else
     {
@@ -397,6 +411,14 @@ bool radio_submit(struct radio *r, const struct radio_req *req)
 
     pthread_cond_signal(&r->wake);
     pthread_mutex_unlock(&r->lock);
+
+    /* Always logged: what happened to a transmission must not be a guess. */
+    if (req->kind == REQ_KEY || (req->kind == REQ_UNKEY && req->client))
+    {
+        log_msg(LOG_INFO, "client %u asks to %s transmitting", req->client,
+                req->kind == REQ_KEY ? "start" : "stop");
+    }
+
     return ok;
 }
 
@@ -787,6 +809,12 @@ static bool read_ptt(struct radio *r, ptt_t *ptt)
     return worked(r, rc, "get_ptt");
 }
 
+static double on_air_s(const struct radio *r)
+{
+    return r->on_air_since ? (double)(now_ms() - r->on_air_since) / 1000.0
+           : 0.0;
+}
+
 static void get_ptt(struct radio *r)
 {
     ptt_t ptt = RIG_PTT_OFF;
@@ -812,8 +840,7 @@ static void get_ptt(struct radio *r)
             log_msg(LOG_ERROR, "%s: the radio was keyed but never said that it "
                     "was transmitting; unkeying it", r->info.name);
             pthread_mutex_lock(&r->lock);
-            r->want_unkey = true;
-            r->unkey_client = 0;
+            ask_unkey(r, 0);
             pthread_mutex_unlock(&r->lock);
             post(r, &ev);
         }
@@ -827,9 +854,29 @@ static void get_ptt(struct radio *r)
 
     rstate_set(&r->state, P_TRX, ptt != RIG_PTT_OFF, 0);
 
+    /* CW text keys and unkeys the radio with every word. */
+    if (!was && ptt != RIG_PTT_OFF)
+    {
+        r->on_air_since = now_ms();
+
+        if (!r->cw_sending)
+        {
+            log_msg(LOG_INFO, "%s: transmitting, but not keyed by tcid",
+                    r->info.name);
+        }
+    }
+
     if (was && ptt == RIG_PTT_OFF)
     {
         struct radio_event ev = { EV_RADIO_OFF, REQ_UNKEY, P_TRX, 0, true };
+
+        if (!r->cw_sending)
+        {
+            log_msg(LOG_INFO, "%s: receiving again after %.1f s, but not "
+                    "unkeyed by tcid", r->info.name, on_air_s(r));
+        }
+
+        r->on_air_since = 0;
 
         r->keyed = false;
         forget_tx_meters(r);
@@ -1125,11 +1172,52 @@ static int set_ptt(struct radio *r, ptt_t ptt)
     return rig_set_ptt(r->rig, RIG_VFO_CURR, ptt);
 }
 
+/* How long it took, and whether it had to wait for its turn: an answer the
+ * radio owes to an earlier command can take seconds. */
+static void log_unkeyed(struct radio *r, int64_t first_try, double on_air)
+{
+    int64_t asked;
+    int64_t took;
+    char waited[80] = "";
+
+    pthread_mutex_lock(&r->lock);
+    asked = r->unkey_asked_at;
+
+    /* Asked again meanwhile: that one is still to come. */
+    r->unkey_asked_at = r->want_unkey ? now_ms() : 0;
+    pthread_mutex_unlock(&r->lock);
+    took = asked ? now_ms() - asked : 0;
+
+    if (asked && first_try - asked >= SLOW_UNKEY_MS)
+    {
+        snprintf(waited, sizeof(waited), ", %.1f s of it waiting for an earlier "
+                 "command", (double)(first_try - asked) / 1000.0);
+    }
+
+    if (!asked)
+    {
+        log_msg(LOG_INFO, "%s: receiving again after %.1f s", r->info.name,
+                on_air);
+    }
+    else if (on_air > 0.0)
+    {
+        log_msg(LOG_INFO, "%s: receiving again after %.1f s, confirmed %.2f s "
+                "after the request%s", r->info.name, on_air,
+                (double) took / 1000.0, waited);
+    }
+    else
+    {
+        log_msg(LOG_INFO, "%s: it was not transmitting, confirmed %.2f s after "
+                "the request%s", r->info.name, (double) took / 1000.0, waited);
+    }
+}
+
 /* One attempt to unkey. It counts only when the radio confirms it, or, if
  * the radio can't say, when it accepted the command. */
 static bool try_unkey(struct radio *r)
 {
     ptt_t ptt = RIG_PTT_OFF;
+    int64_t first_try;
 
     if (!r->unkey_from)
     {
@@ -1171,11 +1259,14 @@ static bool try_unkey(struct radio *r)
         return false;
     }
 
+    first_try = r->unkey_from;
     r->keyed = false;
     r->unkey_from = 0;
     rstate_set(&r->state, P_TRX, 0, 0);
     forget_tx_meters(r);
     tx_over(r);
+    log_unkeyed(r, first_try, on_air_s(r));
+    r->on_air_since = 0;
     return_power(r);
     return true;
 }
@@ -1263,6 +1354,7 @@ static bool do_key(struct radio *r, const struct radio_req *req)
      * command may have arrived and only its answer been lost. */
     r->keyed = true;
     r->keyed_at = now_ms();
+    r->on_air_since = r->keyed_at;
     r->keyed_seen = false;
     r->off_reads = 0;
 
@@ -1271,13 +1363,13 @@ static bool do_key(struct radio *r, const struct radio_req *req)
     if (!worked(r, set_ptt(r, req->a ? RIG_PTT_ON_DATA : RIG_PTT_ON), "key"))
     {
         pthread_mutex_lock(&r->lock);
-        r->want_unkey = true;
-        r->unkey_client = 0;
+        ask_unkey(r, 0);
         pthread_mutex_unlock(&r->lock);
         return false;
     }
 
     rstate_set(&r->state, P_TRX, 1, 0);
+    log_msg(LOG_INFO, "%s: transmitting", r->info.name);
     return true;
 }
 
@@ -1457,7 +1549,7 @@ static void lost(struct radio *r)
     {
         /* It may still be on the air: unkey it before anything else. */
         pthread_mutex_lock(&r->lock);
-        r->want_unkey = true;
+        ask_unkey(r, r->unkey_client);
         pthread_mutex_unlock(&r->lock);
     }
 }

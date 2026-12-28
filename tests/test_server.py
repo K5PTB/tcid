@@ -551,6 +551,36 @@ class WithRadio(unittest.TestCase):
         c.ask("trx:0,false;", "trx:0,false")
         self.assertFalse(self.radio.on_air())
 
+    def test_transmissions_are_logged(self):
+        """Without -v: the request, the start and the confirmed end."""
+        tcid = self.start()
+        c = tcid.client()
+        c.ask("trx:0,true;", "trx:0,true")
+        c.run(0.5)
+        c.ask("trx:0,false;", "trx:0,false")
+        tcid.wait_log("receiving again")
+        mine = [x.split(" ", 1)[1] for x in tcid.lines if "transmitting" in x
+                or "receiving" in x]
+        self.assertEqual(mine[0], "client 1 asks to start transmitting")
+        self.assertRegex(mine[1], r": transmitting$")
+        self.assertEqual(mine[2], "client 1 asks to stop transmitting")
+        self.assertRegex(mine[3], r": receiving again after 0\.[5-9] s, "
+                         r"confirmed 0\.\d\d s after the request$")
+        self.assertEqual(len(mine), 4)
+        c.ask("trx:0,false;", "trx:0,false")
+        tcid.wait_log("it was not transmitting, confirmed")
+
+    def test_a_late_unkey_says_why(self):
+        """The radio is still busy with an earlier command."""
+        tcid = self.start()
+        c = tcid.client()
+        c.ask("trx:0,true;", "trx:0,true")
+        self.radio.delay = 0.8
+        c.run(1.0)
+        c.send("trx:0,false;")
+        tcid.wait_log("waiting for an earlier command")
+        self.radio.delay = 0
+
     def test_client_drops_while_transmitting(self):
         c = self.start().client()
         c.ask("trx:0,true;", "trx:0,true")
