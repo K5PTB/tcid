@@ -11,12 +11,27 @@ Other TCI programs should work too.
 It also carries the radio's audio, both ways, over the same connection. A program
 that uses tcid needs no sound device or virtual audio cable of its own.
 
-**Status:** early. It controls one radio. Control has been tried with a Xiegu
-X6200 and a FLEX-6500. Audio has worked both ways with the X6200 on a Raspberry Pi
-5 (Debian 13), with the FLEX-6500 directly on macOS, and with the FLEX-6500 through
-SmartSDR on Windows 11. WSJT-X has received through it.
+**New here?** [Getting started](GETTING-STARTED.md) goes step by step from finding
+your radio's settings to the first FT8 transmission.
+
+**Status:** early. It controls one radio. WSJT-X has received and transmitted FT8
+through it, both directly and through AetherSDR. These radios have been tried:
+
+| Radio | Where tcid ran |
+|---|---|
+| Icom IC-7100 | macOS, Raspberry Pi 5 (Debian 13), Windows 11 |
+| Xiegu X6200 | Raspberry Pi 5 |
+| FLEX-6500 | macOS directly, Windows 11 through SmartSDR |
+
+If you try another one, please say how it went in an
+[issue](https://github.com/K5PTB/tcid/issues).
 
 ## Build
+
+Get the source:
+
+    git clone https://github.com/K5PTB/tcid.git
+    cd tcid
 
 You need CMake, Hamlib 4.6.2 or later, libwebsockets and pkg-config. On macOS:
 
@@ -57,6 +72,9 @@ setting of a model.
 
 Then connect a TCI program to port **50002**. If the radio is off or unplugged,
 tcid keeps trying to reach it.
+
+tcid logs when a program asks to transmit, when the radio does, and when it has
+confirmed that it receives again. `-v` logs every command too.
 
 ## Audio
 
