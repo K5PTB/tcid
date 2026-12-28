@@ -4,6 +4,16 @@ foreach(name text proto audio)
   add_test(NAME ${name} COMMAND test_${name})
 endforeach()
 
+# It contains miniaudio, to reach a function inside it.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(test_unplug test_unplug.c)
+  get_target_property(defs miniaudio COMPILE_DEFINITIONS)
+  target_compile_definitions(test_unplug PRIVATE ${defs})
+  target_compile_options(test_unplug PRIVATE -w)
+  target_link_libraries(test_unplug PRIVATE Threads::Threads ${CMAKE_DL_LIBS} m)
+  add_test(NAME unplug COMMAND test_unplug)
+endif()
+
 find_package(Python3 COMPONENTS Interpreter)
 find_program(RIGCTLD rigctld)
 if(Python3_Interpreter_FOUND)

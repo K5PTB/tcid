@@ -427,6 +427,16 @@ static bool never_works(int rc)
     return rc == -RIG_ENAVAIL || rc == -RIG_ENIMPL;
 }
 
+/* Hamlib's text for an error, without its log and its line end. */
+static const char *reason(int rc)
+{
+    static _Thread_local char text[80];
+
+    snprintf(text, sizeof(text), "%s", rigerror2(rc));
+    text[strcspn(text, "\r\n")] = '\0';
+    return text;
+}
+
 /* Notes whether the link still works, and says whether the call did. */
 static bool worked(struct radio *r, int rc, const char *what)
 {
@@ -441,7 +451,7 @@ static bool worked(struct radio *r, int rc, const char *what)
         r->link_errors++;
     }
 
-    log_msg(LOG_DEBUG, "%s: %s: %.60s", r->info.name, what, rigerror(rc));
+    log_msg(LOG_DEBUG, "%s: %s: %.60s", r->info.name, what, reason(rc));
     return false;
 }
 
@@ -1529,7 +1539,7 @@ static void try_open(struct radio *r)
         {
             log_msg(LOG_ERROR, "%s: can't open %s: %.80s", r->info.name,
                     r->cfg.device[0] ? r->cfg.device : "the radio",
-                    rigerror(rc));
+                    reason(rc));
         }
 
         if (r->rig)

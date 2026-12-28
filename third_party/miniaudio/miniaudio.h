@@ -29896,7 +29896,17 @@ static ma_result ma_device_wait__alsa(ma_device* pDevice, ma_snd_pcm_t* pPCM, st
                 /* The PCM is in a xrun state. This will be recovered from at a higher level. We can disregard this. */
             } else {
                 ma_log_postf(ma_device_get_log(pDevice), MA_LOG_LEVEL_WARNING, "[ALSA] POLLERR detected. status = %d\n", ((ma_snd_pcm_state_proc)pDevice->pContext->alsa.snd_pcm_state)(pPCM));
+
+                /* tcid: an unplugged card. poll() returns at once from now on, so waiting would never end. */
+                if (state == MA_SND_PCM_STATE_DISCONNECTED) {
+                    return MA_NO_DEVICE;
+                }
             }
+        }
+
+        /* tcid: this is how the kernel reports a card that is gone. snd_pcm_state() may still say it is running. */
+        if ((revents & POLLNVAL) != 0) {
+            return MA_NO_DEVICE;
         }
 
         if ((revents & requiredEvent) == requiredEvent) {
