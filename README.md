@@ -135,6 +135,8 @@ programs on this computer can connect. For remote use, set `listen` to one
 address, such as this computer's tailnet address, and only do so on a network you
 trust.
 
+- On Windows, give programs the address `127.0.0.1`, not `localhost`: tcid has no
+  IPv6 there, and some programs (WSJT-X) try only that.
 - One program transmits at a time. Any program can unkey.
 - If the program that keyed the radio disconnects, or stops answering for
   3 seconds, tcid unkeys the radio.

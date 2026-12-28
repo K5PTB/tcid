@@ -479,6 +479,8 @@ class CommandLine(unittest.TestCase):
             self.skipTest("no IPv6")
         tcid = Tcid("-m", "1")
         self.addCleanup(tcid.stop)
+        if tcid.has("not listening on ::1"):
+            self.skipTest("libwebsockets without IPv6")
         a = tcid.client(host="::1")
         b = tcid.client(host="127.0.0.1")
         a.ask("vfo:0,0,14074000;", "vfo:0,0,14074000")

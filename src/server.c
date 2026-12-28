@@ -755,6 +755,16 @@ static bool open_network(void)
         info.iface = listen;
     }
 
+#if !defined(LWS_WITH_IPV6)
+    /* As built for MSYS2. It would only write a line and not listen. */
+    if (strchr(listen, ':'))
+    {
+        log_msg(LOG_ERROR, "can't listen on %s: libwebsockets was built "
+                "without IPv6", listen);
+        return false;
+    }
+#endif
+
     lws_set_log_level(LLL_ERR | LLL_WARN, library_log);
     srv.context = lws_create_context(&info);
 
@@ -769,10 +779,15 @@ static bool open_network(void)
      * first, which is often this one. A computer may do without IPv6. */
     if (strcasecmp(listen, "local") == 0)
     {
+        bool ok = false;
+
+#if defined(LWS_WITH_IPV6)
         info.iface = "::1";
         info.vhost_name = "ipv6";
+        ok = lws_create_vhost(srv.context, &info) != NULL;
+#endif
 
-        if (!lws_create_vhost(srv.context, &info))
+        if (!ok)
         {
             log_msg(LOG_INFO, "not listening on ::1: use 127.0.0.1 instead of "
                     "localhost if a program can't connect");
