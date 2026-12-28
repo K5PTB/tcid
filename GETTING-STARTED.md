@@ -48,25 +48,25 @@ that, or enough of it to tell it apart.
 
 ## 3. Start tcid
 
-This is the command for an Icom IC-7100 on a Mac. Put in your own model number
-(`-m`), port (`-r`), speed (`-s`) and sound device. The speed must match the one
-set in the radio's menu.
-
-    build/tcid -m 3070 -r /dev/cu.usbserial-11210 -s 19200 \
-        -C rts_state=OFF -C dtr_state=OFF --audio "USB Audio CODEC"
-
-On Windows, on one line:
+This is the command for an Icom IC-7100 on Windows, all on one line. Put in your
+own model number (`-m`), port (`-r`), speed (`-s`) and sound device. The speed must
+match the one set in the radio's menu.
 
     tcid.exe -m 3070 -r COM3 -s 19200 -C rts_state=OFF -C dtr_state=OFF --audio "USB Audio CODEC"
+
+On macOS and Linux only the program and the port look different. On a Mac:
+
+    build/tcid -m 3070 -r /dev/cu.usbserial-11210 -s 19200 -C rts_state=OFF -C dtr_state=OFF --audio "USB Audio CODEC"
 
 The two `-C` settings are for radios that can be keyed by the RTS or DTR line of
 the serial port. They keep both lines off.
 
-You want to see these lines:
+You want to see these lines. The sound device's full name differs a little from
+system to system:
 
     listening on port 50002 (this computer only)
-    sound: ready to receive from "USB Audio CODEC"
-    sound: ready to transmit to "USB Audio CODEC"
+    sound: ready to receive from "Microphone (USB Audio CODEC )"
+    sound: ready to transmit to "Speakers (USB Audio CODEC )"
     IC-7100: connected
 
 ## 4. Connect a program
