@@ -882,8 +882,8 @@ class WithSound(unittest.TestCase):
         c = tcid.client()
         other = tcid.client()
         c.ask("drive:0,40;", "drive:0,40")
-        c.ask("tune_drive:0;", "tune_drive:0,40")
-        c.ask("tune_drive:0,10;", "tune_drive:0,10")
+        c.ask("tune_drive:0;", "tune_drive:0,10")
+        c.ask("tune_drive:0,12;", "tune_drive:0,12")
         other.run(0.3)
         self.radio.sent.clear()
         start = len(other.log)
@@ -896,12 +896,47 @@ class WithSound(unittest.TestCase):
         c.ask("tune:0,false;", "tune:0,false")
         other.wait("tune:0,false", start=start)
         self.assertFalse(self.radio.on_air())
-        self.assertEqual(self.order(), [0.1, "key", 0.15, "unkey", 0.4])
+        self.assertEqual(self.order(), [0.12, "key", 0.15, "unkey", 0.4])
         # The tune power is never mistaken for the operator's setting.
         other.run(1.0)
         self.assertNotIn("drive", [x.split(":")[0]
                                    for x in other.log[start:]])
         tcid.wait_log("s of tone, peak -6.0 dB")
+
+    def test_first_tune_is_at_low_power(self):
+        c = self.start().client()
+        c.ask("drive:0,100;", "drive:0,100")
+        self.radio.sent.clear()
+        c.ask("tune:0,true;", "tune:0,true")
+        c.ask("tune:0,false;", "tune:0,false")
+        wait_for("the power", lambda: len(self.order()) == 4)
+        self.assertEqual(self.order(), [0.1, "key", "unkey", 1.0])
+
+    def test_tune_limit(self):
+        with tempfile.TemporaryDirectory() as folder:
+            name = os.path.join(folder, "tcid.conf")
+            with open(name, "w") as f:
+                f.write("[tcid]\ntune_limit = 1\n")
+            tcid = self.start("-f", name)
+        c = tcid.client()
+        c.ask("drive:0,40;", "drive:0,40")
+        c.ask("tune:0,true;", "tune:0,true")
+        began = time.monotonic()
+        c.wait("tune:0,false", timeout=3, start=len(c.log))
+        self.assertAlmostEqual(time.monotonic() - began, 1.0, delta=0.4)
+        self.assertFalse(self.radio.on_air())
+        wait_for("the power", lambda: abs(self.powers()[-1] - 0.4) < 0.001)
+        tcid.wait_log("the longest allowed")
+
+    def test_split_is_noticed_soon(self):
+        c = self.start().client()
+        for command, told in (("S 1 VFOB", "true"), ("S 0 VFOA", "false")) * 2:
+            start = len(c.log)
+            self.radio.ask(command)
+            c.wait("split_enable:0," + told, timeout=0.8, start=start)
+        self.radio.sent.clear()
+        c.run(2.0)
+        self.assertGreater(len(self.radio.commands(r"^(s|\\get_split_vfo)\b")), 6)
 
     def test_power_changed_while_tuning(self):
         c = self.start().client()
@@ -1131,12 +1166,15 @@ class WithPlainRadio(unittest.TestCase):
             with self.radio.lock:
                 self.radio.asked.clear()
             start = len(c.log)
-            for _ in range(50):
+            end = time.monotonic() + 15
+            asked = []
+            # By questions, not by time: a busy computer asks fewer.
+            while len(asked) < 45 and time.monotonic() < end:
                 if moving:
                     self.radio.hz[0] += 10
                 c.run(0.04)
-            with self.radio.lock:
-                asked = list(self.radio.asked)
+                with self.radio.lock:
+                    asked = list(self.radio.asked)
             steps = len([x for x in c.log[start:]
                          if x.startswith("vfo:0,0,")])
             return asked.count("25 00") / len(asked), steps, asked
@@ -1147,7 +1185,7 @@ class WithPlainRadio(unittest.TestCase):
               file=sys.stderr)
         self.assertLess(still, 0.3)
         self.assertGreater(share, 0.4)
-        self.assertGreater(steps, 14)
+        self.assertGreater(steps, 16)
         # Nothing important is forgotten meanwhile.
         self.assertGreater(asked.count("1c 00"), 2)
         self.assertGreater(asked.count("26 00"), 2)

@@ -621,7 +621,7 @@ static void test_audio_commands(void)
     CHECK(strstr(out[3], "audio_samplerate:48000;audio_stream_sample_type:"
                  "float32;audio_stream_channels:2;audio_stream_samples:2048;"
                  "tx_stream_audio_buffering:50;"));
-    CHECK(strstr(out[3], "tune:0,false;tune_drive:0,25;"));
+    CHECK(strstr(out[3], "tune:0,false;tune_drive:0,10;"));
     forget();
     say(1, "audio_samplerate:12000;audio_samplerate:44100;audio_samplerate;");
     CHECK_STR(out[1], "audio_samplerate:12000;audio_samplerate:12000;"
@@ -744,14 +744,14 @@ static void test_tune(void)
 
     with_sound = true;
     setup(1);
-    say(1, "tune_drive:0;tune_drive:0,10;tune_drive:0,101;");
-    CHECK_STR(out[1], "tune_drive:0,25;tune_drive:0,10;tune_drive:0,10;");
-    CHECK_STR(out[2], "tune_drive:0,10;");
+    say(1, "tune_drive:0;tune_drive:0,12;tune_drive:0,101;");
+    CHECK_STR(out[1], "tune_drive:0,10;tune_drive:0,12;tune_drive:0,12;");
+    CHECK_STR(out[2], "tune_drive:0,12;");
     CHECK(radio[0].n == 0);     /* nothing is set until it is used */
     forget();
     say(1, "tune:0,true;");
     CHECK(radio[0].n == 1 && radio[0].req[0].kind == REQ_KEY);
-    CHECK(radio[0].req[0].a == 1 && radio[0].req[0].b == 10);
+    CHECK(radio[0].req[0].a == 1 && radio[0].req[0].b == 12);
     CHECK_STR(out[1], "");
     carry_out(0, true);
     CHECK(source() == TXS_TONE);
@@ -824,6 +824,105 @@ static void test_tune(void)
     with_sound = false;
 }
 
+/* Until a client sets the tune power, it is low. */
+static void test_first_tune_power(void)
+{
+    with_sound = true;
+    setup(1);
+    CHECK(proto_connect(&p, 3, now));
+    CHECK(has(3, "drive:0,25;") && has(3, "tune_drive:0,10;"));
+    forget();
+    later(30);
+    CHECK_STR(out[1], "");
+
+    /* Never above the radio's own power, and everyone hears of it. */
+    rstate_set(&radio[0].state, P_DRIVE, 4, 0);
+    later(30);
+    CHECK(has(1, "tune_drive:0,4;") && has(2, "tune_drive:0,4;"));
+    forget();
+    say(1, "tune:0,true;");
+    CHECK(radio[0].n == 1 && radio[0].req[0].b == 4);
+    carry_out(0, true);
+
+    /* The carrier stays as it is until the next one. */
+    rstate_set(&radio[0].state, P_DRIVE, 50, 0);
+    later(30);
+    CHECK(has(1, "drive:0,50;") && !has(1, "tune_drive"));
+    say(1, "tune:0,false;");
+    carry_out(0, true);
+    later(30);
+    CHECK(has(1, "tune_drive:0,10;"));
+    forget();
+    say(1, "tune:0,true;");
+    CHECK(radio[0].req[0].b == 10);
+    carry_out(0, true);
+    say(1, "tune:0,false;");
+    carry_out(0, true);
+
+    /* What a client sets counts, and stays. */
+    say(1, "tune_drive:0,60;");
+    rstate_set(&radio[0].state, P_DRIVE, 5, 0);
+    forget();
+    later(30);
+    CHECK(!has(1, "tune_drive"));
+    say(1, "tune:0,true;");
+    CHECK(radio[0].req[0].b == 60);
+
+    /* The power isn't known yet. */
+    setup(1);
+    rstate_forget(&radio[0].state, P_DRIVE);
+    p.tune_drive_told[0] = -1;
+    say(1, "tune:0,true;");
+    CHECK(radio[0].n == 1 && radio[0].req[0].b == 10);
+    with_sound = false;
+}
+
+static void test_tune_limit(void)
+{
+    with_sound = true;
+    setup(1);
+    p.tune_limit_ms = 5000;
+    say(1, "tune:0,true;");
+    carry_out(0, true);
+    later(30);
+    forget();
+    later(4900);
+    CHECK(radio[0].n == 0);
+    later(100);
+    CHECK(radio[0].n == 1 && radio[0].req[0].kind == REQ_UNKEY);
+    later(100);
+    CHECK(radio[0].n == 1);     /* asked once: the radio repeats it */
+    carry_out(0, true);
+    later(30);
+    CHECK(has(1, "tune:0,false;") && has(2, "tune:0,false;"));
+    CHECK(has(1, "trx:0,false;"));
+
+    /* The next one has all its time, even straight after the last. */
+    say(1, "tune:0,true;");
+    carry_out(0, true);
+    later(30);
+    later(4000);
+    say(1, "tune:0,false;tune:0,true;");
+    carry_out(0, true);
+    carry_out(0, true);
+    later(30);
+    forget();
+    later(4000);
+    CHECK(radio[0].n == 0);
+    later(1000);
+    CHECK(radio[0].n == 1 && radio[0].req[0].kind == REQ_UNKEY);
+    carry_out(0, true);
+
+    /* Only for a carrier. */
+    forget();
+    say(1, "trx:0,true,tci;");
+    carry_out(0, true);
+    later(30);
+    later(60000);
+    CHECK(radio[0].n == 0);
+    with_sound = false;
+}
+
 int main(void)
 {
     test_greeting();
@@ -843,5 +942,7 @@ int main(void)
     test_transmit_audio();
     test_data_modes_only();
     test_tune();
+    test_first_tune_power();
+    test_tune_limit();
     return DONE();
 }

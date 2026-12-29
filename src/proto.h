@@ -65,8 +65,11 @@ struct proto
 
     struct txlock tx;
     enum tx_source source;      /* of the transmission `tx` is about */
-    int tune_drive[MAX_RADIOS]; /* percent, -1 = whatever the drive is */
-    bool tune_told[MAX_RADIOS]; /* what clients heard last */
+    int tune_drive[MAX_RADIOS]; /* percent, -1 = no client has set it */
+    int tune_drive_told[MAX_RADIOS];    /* what clients heard last, or -1 */
+    bool tune_told[MAX_RADIOS]; /* the same */
+    int tune_limit_ms;          /* a carrier isn't on for longer */
+    int64_t tune_since;         /* 0 = not tuning, or not yet noticed */
     struct proto_hold hold[MAX_RADIOS][P_COUNT];
     int64_t client_at[MAX_RADIOS];      /* when a client last set anything */
     uint32_t seen[MAX_RADIOS];          /* parameters reported before */

@@ -41,6 +41,7 @@ struct config
     char listen[128];           /* "local", "all" or an address */
     int port;
     int link_timeout_s;
+    int tune_limit_s;
     char allow_origin[256];     /* host names, separated by commas */
     int n_radios;
     struct radio_config radio[MAX_RADIOS];

@@ -23,6 +23,7 @@
 #define OPERATOR_MS      1000
 #define SENSOR_MS        200
 #define DEFAULT_WPM      20
+#define TUNE_PERCENT     10     /* until a client sets it, as in AetherSDR */
 #define NO_MIC_DBM       "-100.0"
 
 #define ON_OFF(x)        ((x) ? "true" : "false")
@@ -279,17 +280,45 @@ static bool can_tune(const struct proto *p, int r)
     return p->radio[r].info->can_tx && p->radio[r].sound_ready;
 }
 
-/* Only where it means something: a radio whose power can't be changed tunes
- * with what is set on it. */
-static void add_tune_drive(struct proto *p, struct text *t, int r)
+/* The power a tune carrier goes out at, in percent. Until a client sets it, it
+ * is low, and never above the radio's own. -1 = not known, or it can't be
+ * changed: such a radio tunes with what is set on it. */
+static int tune_power(const struct proto *p, int r)
 {
     struct pval drive = rstate_get(p->radio[r].state, P_DRIVE);
 
-    if (can_tune(p, r) && p->radio[r].info->can_tune_power
-            && (p->tune_drive[r] >= 0 || drive.known))
+    if (!can_tune(p, r) || !p->radio[r].info->can_tune_power)
     {
-        add(t, "tune_drive:%d,%d;", r,
-            p->tune_drive[r] >= 0 ? p->tune_drive[r] : (int) drive.a);
+        return -1;
+    }
+
+    if (p->tune_drive[r] >= 0)
+    {
+        return p->tune_drive[r];
+    }
+
+    /* A new drive doesn't change the carrier that is on the air. */
+    if (p->tx.phase != TX_FREE && p->tx.kind == TX_TUNE && p->tx.radio == r
+            && p->tune_drive_told[r] >= 0)
+    {
+        return p->tune_drive_told[r];
+    }
+
+    if (!drive.known)
+    {
+        return -1;
+    }
+
+    return drive.a < TUNE_PERCENT ? (int) drive.a : TUNE_PERCENT;
+}
+
+static void add_tune_drive(struct proto *p, struct text *t, int r)
+{
+    int percent = tune_power(p, r);
+
+    if (percent >= 0)
+    {
+        add(t, "tune_drive:%d,%d;", r, percent);
     }
 }
 
@@ -488,13 +517,20 @@ static bool key(struct proto *p, int r, unsigned client, enum tx_kind kind,
     }
 
     p->source = source;
+    p->tune_since = 0;
     memset(&req, 0, sizeof(req));
     req.kind = REQ_KEY;
     req.param = P_TRX;
     req.client = client;
     req.a = source != TXS_RADIO;
-    req.b = kind == TX_TUNE && p->radio[r].info->can_tune_power
-            ? p->tune_drive[r] : -1;
+    req.b = -1;
+
+    if (kind == TX_TUNE && p->radio[r].info->can_tune_power)
+    {
+        int percent = tune_power(p, r);
+
+        req.b = percent >= 0 ? percent : TUNE_PERCENT;
+    }
 
     if (!submit(p, r, &req))
     {
@@ -629,7 +665,7 @@ static void cmd_tune_drive(struct proto *p, unsigned client, int r,
     {
         struct radio_req req;
 
-        p->tune_drive[r] = (int) percent;
+        p->tune_drive[r] = p->tune_drive_told[r] = (int) percent;
         add_tune_drive(p, &t, r);
         send_all(p, &t);
 
@@ -1200,6 +1236,8 @@ void proto_init(struct proto *p,
     p->cw_empty_sent = true;
     txlock_init(&p->tx);
     memset(p->tune_drive, -1, sizeof(p->tune_drive));
+    memset(p->tune_drive_told, -1, sizeof(p->tune_drive_told));
+    p->tune_limit_ms = 30000;
 }
 
 void proto_add_radio(struct proto *p, const struct proto_radio *radio)
@@ -1454,6 +1492,28 @@ static void tick_sensors(struct proto *p, struct proto_client *c, int64_t now)
     send_to(p, c->id, &t);
 }
 
+/* For a client that has hung, or forgotten: the carrier needs nothing from it
+ * and would stay on. */
+static void tick_tune_limit(struct proto *p, int64_t now)
+{
+    if (p->tx.kind != TX_TUNE
+            || (p->tx.phase != TX_KEYING && p->tx.phase != TX_ON))
+    {
+        return;
+    }
+
+    if (!p->tune_since)
+    {
+        p->tune_since = now;
+    }
+    else if (now - p->tune_since >= p->tune_limit_ms)
+    {
+        log_msg(LOG_INFO, "tuning for %d s, the longest allowed (tune_limit): "
+                "unkeying", p->tune_limit_ms / 1000);
+        unkey(p, p->tx.radio, 0);
+    }
+}
+
 void proto_tick(struct proto *p, int64_t now)
 {
     int64_t hz;
@@ -1472,8 +1532,11 @@ void proto_tick(struct proto *p, int64_t now)
         unkey(p, p->tx.radio, 0);
     }
 
+    tick_tune_limit(p, now);
+
     for (r = 0; r < p->n_radios; r++)
     {
+        int percent = tune_power(p, r);
         uint32_t dirty = rstate_take_dirty(p->radio[r].state)
                          & ~(uint32_t) P_METERS;
         /* A client's change can move other settings with it, as a mode does
@@ -1503,6 +1566,12 @@ void proto_tick(struct proto *p, int64_t now)
         }
 
         p->seen[r] |= dirty;
+
+        if (percent >= 0 && percent != p->tune_drive_told[r])
+        {
+            p->tune_drive_told[r] = percent;
+            add_tune_drive(p, &t, r);
+        }
 
         if (tuning(p, r) != p->tune_told[r])
         {

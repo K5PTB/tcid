@@ -177,9 +177,11 @@ tcid adds no commands of its own.
 - **`audio_start` and `audio_stop`** are repeated to the client that sent them.
   WSJT-X waits for that.
 - **`tune`** sends a 1500 Hz tone at the `tune_drive` power, then puts the
-  radio's own power back. It is refused in CW, and without a sound device. It has
-  no time limit. If the radio's power can't be set, there is no `tune_drive`, and
-  the tone goes out at the power set on the radio.
+  radio's own power back. It is refused in CW, and without a sound device. It
+  stops after 30 seconds (`tune_limit` in the settings file).
+- **`tune_drive`** is 10% until a program sets it, or the radio's own power if that
+  is lower. If the radio's power can't be set, there is no `tune_drive`, and the
+  tone goes out at the power set on the radio.
 - **IQ and line-out streams** are not available.
 - **Filter edges** come from the mode, because Hamlib reports only a width.
 - **`tx_sensors`** has no microphone level (always -100.0), and an SWR of 0.0

@@ -12,6 +12,9 @@ port = 50002
 # seconds.
 link_timeout = 3
 
+# The longest a tune carrier stays on, in seconds (1 to 600).
+tune_limit = 30
+
 # Web pages from other sites can't connect. To allow one, give its host name
 # here (several are separated by commas).
 #allow_origin = shack.example

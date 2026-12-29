@@ -809,6 +809,7 @@ bool server_run(const struct config *cfg)
     srv.cfg = cfg;
     srv.link_timeout_ms = cfg->link_timeout_s * 1000;
     proto_init(&srv.proto, send_text, NULL);
+    srv.proto.tune_limit_ms = cfg->tune_limit_s * 1000;
     audio_init(&srv.audio, send_audio, NULL);
 
     ok = open_radios() && open_network();

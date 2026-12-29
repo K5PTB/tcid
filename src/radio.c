@@ -45,8 +45,9 @@
 
 enum step
 {
-    S_PTT, S_FREQ, S_MODE, S_METERS,            /* every cycle */
-    S_VFO, S_FREQ_B, S_SPLIT, S_RIT, S_XIT, S_LOCK, S_DRIVE, S_AGC, S_NB,
+    /* Every cycle. Split too: programs decide by it whether to transmit. */
+    S_PTT, S_FREQ, S_MODE, S_SPLIT, S_METERS,
+    S_VFO, S_FREQ_B, S_RIT, S_XIT, S_LOCK, S_DRIVE, S_AGC, S_NB,
     S_NR, S_ANF, S_APF, S_NF, S_SQL, S_AF, S_MUTE, S_MON, S_MON_LEVEL,
     S_KEYSPD, S_RIT_ON, S_XIT_ON,               /* in turn */
     S_COUNT
@@ -1682,7 +1683,7 @@ static void slow_step(struct radio *r, int s)
 {
     static const enum param params[S_COUNT] =
     {
-        [S_FREQ_B] = P_FREQ_B, [S_SPLIT] = P_SPLIT, [S_RIT] = P_RIT,
+        [S_FREQ_B] = P_FREQ_B, [S_RIT] = P_RIT,
         [S_XIT] = P_XIT, [S_LOCK] = P_LOCK, [S_DRIVE] = P_DRIVE,
         [S_AGC] = P_AGC, [S_NB] = P_NB, [S_NR] = P_NR, [S_ANF] = P_ANF,
         [S_APF] = P_APF, [S_NF] = P_NF, [S_SQL] = P_SQL, [S_AF] = P_AF,
@@ -1714,9 +1715,6 @@ static bool slow_step_useful(const struct radio *r, int s)
 
     case S_FREQ_B:
         return r->info.can_get[P_FREQ_B];
-
-    case S_SPLIT:
-        return r->info.can_get[P_SPLIT];
 
     case S_RIT:
         return r->info.can_get[P_RIT];
@@ -1799,6 +1797,12 @@ static void poll_step(struct radio *r)
     bool all_done = false;
     int tries;
 
+    /* It must not take a turn without asking anything. */
+    if (r->step == S_SPLIT && !r->info.can_get[P_SPLIT])
+    {
+        r->step++;
+    }
+
     /* Every other question while the dial moves, so that the display follows
      * it on a slow link too. */
     if (now_ms() < r->dial_until)
@@ -1833,6 +1837,10 @@ static void poll_step(struct radio *r)
             get_mode(r);
         }
 
+        break;
+
+    case S_SPLIT:
+        refresh(r, P_SPLIT);
         break;
 
     case S_METERS:

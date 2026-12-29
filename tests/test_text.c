@@ -225,19 +225,20 @@ static void test_config(void)
     char err[512] = "";
 
     config_defaults(&c);
-    CHECK(c.port == 50002);
+    CHECK(c.port == 50002 && c.tune_limit_s == 30);
     CHECK_STR(c.listen, "local");
     CHECK(!config_check(&c, err, sizeof(err)));
 
     err[0] = '\0';
     CHECK(read_text(&c, "# a comment\n[tcid]\nlisten = 100.64.0.7\n"
-                    "port=50005\nlink_timeout = 5\n\n[radio]\nmodel = 3073\n"
+                    "port=50005\nlink_timeout = 5\ntune_limit = 60\n\n[radio]\nmodel = 3073\n"
                     "device = /dev/cu.SLAB\nspeed = 19200\n"
                     "hamlib = civaddr=0x94\nhamlib = ptt_type=RTS\n", err,
                     sizeof(err)));
     CHECK_STR(err, "");
     CHECK_STR(c.listen, "100.64.0.7");
     CHECK(c.port == 50005 && c.link_timeout_s == 5 && c.n_radios == 1);
+    CHECK(c.tune_limit_s == 60);
     CHECK(c.radio[0].model == 3073 && c.radio[0].speed == 19200);
     CHECK(c.radio[0].poll_ms == 200 && c.radio[0].n_conf == 2);
     CHECK_STR(c.radio[0].device, "/dev/cu.SLAB");

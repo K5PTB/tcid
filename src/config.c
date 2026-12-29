@@ -18,6 +18,7 @@ void config_defaults(struct config *c)
     snprintf(c->listen, sizeof(c->listen), "local");
     c->port = 50002;
     c->link_timeout_s = 3;
+    c->tune_limit_s = 30;
 }
 
 struct radio_config *config_add_radio(struct config *c)
@@ -88,6 +89,11 @@ bool config_set(struct config *c, struct radio_config *r, const char *key,
         if (strcasecmp(key, "link_timeout") == 0)
         {
             return number(key, value, 1, 60, &c->link_timeout_s, err, errlen);
+        }
+
+        if (strcasecmp(key, "tune_limit") == 0)
+        {
+            return number(key, value, 1, 600, &c->tune_limit_s, err, errlen);
         }
 
         if (strcasecmp(key, "allow_origin") == 0)
